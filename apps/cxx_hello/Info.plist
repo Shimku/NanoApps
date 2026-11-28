@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>	<string>org.nanoapps.cxx_hello</string>
+	<key>CFBundleName</key>		<string>C++ Hello</string>
+	<key>CFBundleExecutable</key>	<string>cxx_hello</string>
+	<key>HBAppKind</key>			<integer>1</integer>
+	<key>HBIconGlyph</key>		<string>code</string>
+	<key>HBIconColor</key>		<string>#2a9d8f</string>
+</dict>
+</plist>
