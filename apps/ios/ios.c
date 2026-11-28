@@ -16,6 +16,10 @@
  *      0x0be80000, streams XBOT directly from PPN NAND into high DRAM, patches
  *      boot_args (RW/RO, Native/Scaled, Non-Verbose/Verbose, Apple/Keep logo),
  *      and jumps straight into XNU -> iOS!
+ *   5. Optional nanort mode: when /iOS/nanort.bin exists, a "nanort" row starts
+ *      that bundle instead of iOS (only when tapped; never Auto-Boot). See
+ *      nanort_stage(): no rootfs manifest, no NAND writes, the bundle is placed
+ *      in a free part of DRAM, and the way back is the iPod's normal restart.
  */
 
 #include "hb_sdk.h"
@@ -94,6 +98,15 @@
 #define XBOT_MAGIC          0x544f4258u /* "XBOT" */
 
 #define IOS_DIR             "/iOS"
+#define NANORT_NAME         "nanort.bin"
+#define NANORT_PATH         "/iOS/nanort.bin"
+#define NANORT_LO_PA        0x08000000u /* nanort bundles may use DRAM up to the */
+#define NANORT_HI_PA        0x0bd00000u /* runtime's reserved area at 0x0bd00000 */
+#define NANORT_NRFS_PA      0x0bd00000u
+#define NANORT_NRFS_MAGIC   0x5346524eu /* "NRFS" */
+#define NBLOG_PA            0x095f0000u
+#define BOOT_MODE_IOS       0u
+#define BOOT_MODE_NANORT    1u
 #define AUTOBOOT_PATH       "/iOS/.autoboot"
 #define SETTINGS_PATH       "/iOS/settings.cfg"
 
@@ -225,9 +238,11 @@ static volatile uint32_t s_light_bezel; /* 1 for white-front nano (iOS 7-10 ligh
 static volatile int32_t  s_devcolor;    /* Nano 7G device color index (0..11, or -1) */
 static volatile uint32_t s_img_in_ios_dir; /* 1 if in /iOS/, 0 if legacy root / */
 static volatile uint32_t s_kern_in_ios_dir;
+static volatile uint32_t s_boot_mode;   /* BOOT_MODE_IOS / BOOT_MODE_NANORT */
 static char s_img_name[48];
 static char s_kernel_name[48];
 static uint32_t s_svc_stub[16] __attribute__((aligned(32)));
+static uint8_t s_wake_buf[4096] __attribute__((aligned(32)));
 
 /* ---- Minimal freestanding helpers (strictly byte-safe for MMU-OFF Strongly-Ordered RAM!) ---- */
 static inline volatile uint32_t *mmio32(uint32_t addr)
@@ -703,7 +718,7 @@ static void nblog_kv(const char *k, uint32_t v)
 
 static void nblog_commit_dram(void)
 {
-    uint32_t pa = 0x095f0000u;
+    uint32_t pa = NBLOG_PA;
     uint32_t self_lo = (uint32_t)(uintptr_t)&nblog_init & ~0xfffffu;
     uint32_t self_hi = self_lo + 0x180000u;
     if (pa + 4096u > self_lo && pa < self_hi)
@@ -2416,6 +2431,7 @@ static uint32_t cl_svc7_call(uint32_t magic)
 }
 
 struct takeover_args {
+    uint32_t mode;
     uint32_t want_rw;
     uint32_t want_native;
     uint32_t logo_mode;
@@ -2426,6 +2442,184 @@ struct takeover_args {
     char     img_name[48];
     char     kern_name[48];
 };
+
+__attribute__((noinline, noreturn))
+static void takeover_stage2(const struct takeover_args *ta);
+
+/* ---- nanort mode (BOOT_MODE_NANORT) ----
+ * Loads /iOS/nanort.bin, an XBOT bundle built by n31/nanort/pack.py in
+ * iOSOniPodNano, and jumps to it. Differences from the iOS path:
+ *  - no rootfs manifest and no N31W write pool: nothing is ever written to
+ *    NAND (the reads are the same read-only PPN reads iOS uses);
+ *  - the bundle may be larger than xnu_ios.bin (big model files), so instead
+ *    of the two fixed staging addresses it is put at the lowest 1 MiB step of
+ *    DRAM that stays clear of this app (with 2 MiB margins), of everything the
+ *    bundle's own stub will write (its region table), of the stub's 16 KiB
+ *    page-table area and of the boot log page; all of 0x0bd00000 and up (the
+ *    runtime's own area, frame buffer, this stack, buffers) is never used;
+ *  - the good-bank bitmap is copied out of RetailOS memory first, since the
+ *    bundle may be streamed over it;
+ *  - the place used is written into the bundle's NRFS file table
+ *    (bundle_start/bundle_end) so nanort can find its files; nanort then
+ *    checks the bundle's CRC-32 before it runs anything.
+ * Every failure shows a colour and restarts through the watchdog, as the
+ * iOS path does. */
+static int ranges_overlap(uint32_t a, uint32_t alen, uint32_t b, uint32_t blen)
+{
+    return a < b + blen && b < a + alen;
+}
+
+static void nanort_progress(uint32_t done, uint32_t total)
+{
+    volatile uint32_t *fb = (volatile uint32_t *)(uintptr_t)PHYS_FB;
+    uint32_t fill = total ? (uint32_t)(((uint64_t)done * 216u) / total) : 0u;
+    for (uint32_t y = 413u; y < 423u; y++)
+        for (uint32_t x = 11u; x < 229u; x++) {
+            uint32_t c = 0xff334155u;
+            if (y >= 414u && y < 422u && x >= 12u && x < 228u)
+                c = ((x - 12u) < fill) ? 0xff22c55eu : 0xff1e293bu;
+            fb[y * 240u + x] = c;
+        }
+    __asm__ volatile("dsb sy" ::: "memory");
+    lcd_push_fb_sync(PHYS_FB);
+}
+
+extern void lv_app_main(void);
+
+__attribute__((noinline, noreturn))
+static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *ta)
+{
+    /* 1. Private copy of the good-bank bitmap (MANIFEST_PHYS is unused in this mode) */
+    uint32_t bm_bytes = l2v->die_blocks * l2v->bm_stride;
+    if (bm_bytes == 0u || bm_bytes > MANIFEST_MAX_BYTES)
+        takeover_fail_diag(0xff6600u, 1u, bm_bytes, 0u, 0u);
+    copy_mem((void *)(uintptr_t)MANIFEST_PHYS, l2v->bitmap, bm_bytes);
+    const uint8_t *bm = (const uint8_t *)(uintptr_t)MANIFEST_PHYS;
+
+    /* 2. Find /iOS/nanort.bin and translate its extents (read-only) */
+    struct hfs_fext *kfexts = (struct hfs_fext *)(uintptr_t)TAKEOVER_FEXT_BUF;
+    struct n31_nand_extent *kexts = (struct n31_nand_extent *)(uintptr_t)TAKEOVER_KEXT_BUF;
+    uint32_t ftl_part_base = 0, nkf = 0, nke = 0;
+    uint64_t ksize64 = 0;
+    if (fs_find_file(l2v, "iOS", ta->kern_name, &ftl_part_base, &ksize64, kfexts, 1360u, &nkf) != 0 ||
+        ksize64 < 0x10000u || ksize64 > (uint64_t)(NANORT_HI_PA - NANORT_LO_PA))
+        takeover_fail(0xff00ffu); /* Magenta: file lookup fail / bad size */
+    if (translate_fexts_append(l2v, ftl_part_base, 0u, kfexts, nkf, kexts, 2048u, &nke) != 0 || nke == 0u)
+        takeover_fail(0xaa00ffu); /* Purple: L2V translate fail */
+    uint32_t ksize = (uint32_t)ksize64;
+    uint32_t unmap_lo = l2v->unmap_lo;
+    nblog_puts("N5 KEXTS ");
+    nblog_kv("ksize", ksize);
+    nblog_kv("nke", nke);
+    nblog_puts("\n");
+    nblog_commit_dram();
+    stage_mark(ta->logo_mode, 5u, 0x84cc16u, 0u, ta->devcolor, ta->light_bezel);
+
+    /* 3. Read the first 4 KiB (stub + XBOT header) into scratch and check it */
+    uint8_t *head = (uint8_t *)(uintptr_t)TAKEOVER_SEC_BUF;
+    {
+        uint32_t v0 = kexts[0].vpn_start;
+        if (ppn_read_vpn_4k(l2v, (v0 < unmap_lo) ? v0 : unmap_lo, bm, head, 4096u) != 0)
+            takeover_fail(0x00ffffu); /* Cyan: read fail */
+    }
+    const struct xbot_hdr *xh = (const struct xbot_hdr *)(uintptr_t)(head + 0x400u);
+    uint32_t nreg = xh->num_regions;
+    if (xh->magic != XBOT_MAGIC || nreg == 0u || nreg > 32u)
+        takeover_fail(0x0088ffu); /* Blue: not an XBOT bundle */
+    const struct xbot_region *rg = (const struct xbot_region *)(uintptr_t)(head + 0x400u + sizeof(struct xbot_hdr));
+
+    /* 4. Choose where to put the bundle */
+    uint32_t syms[6] = {
+        (uint32_t)(uintptr_t)&lv_app_main, (uint32_t)(uintptr_t)&nanort_stage,
+        (uint32_t)(uintptr_t)&takeover_stage2, (uint32_t)(uintptr_t)s_wake_buf,
+        (uint32_t)(uintptr_t)s_svc_stub, (uint32_t)(uintptr_t)n31_apple_logo_flat,
+    };
+    uint32_t app_lo = 0xffffffffu, app_hi = 0u;
+    for (unsigned i = 0; i < 6u; i++) {
+        uint32_t a = syms[i] & ~1u;
+        if (a < app_lo) app_lo = a;
+        if (a > app_hi) app_hi = a;
+    }
+    app_lo = (app_lo > 0x00200000u) ? app_lo - 0x00200000u : 0u;
+    app_hi += 0x00200000u;
+
+    uint32_t stage_pa = 0u;
+    for (uint32_t cand = NANORT_LO_PA; cand + ksize <= NANORT_HI_PA && cand >= NANORT_LO_PA; cand += 0x00100000u) {
+        if (ranges_overlap(cand, ksize, app_lo, app_hi - app_lo)) continue;
+        if (ranges_overlap(cand, ksize, NBLOG_PA, 0x1000u)) continue;
+        if (ranges_overlap(cand, ksize, xh->top_pa, 0x4000u)) continue;
+        int clash = 0;
+        for (uint32_t i = 0; i < nreg && !clash; i++)
+            if (ranges_overlap(cand, ksize, rg[i].dst_pa, rg[i].copy_len + rg[i].zero_len))
+                clash = 1;
+        if (clash) continue;
+        stage_pa = cand;
+        break;
+    }
+    nblog_puts("N6 PLACE ");
+    nblog_kv("app_lo", app_lo);
+    nblog_kv("app_hi", app_hi);
+    nblog_kv("stage", stage_pa);
+    nblog_puts("\n");
+    nblog_commit_dram();
+    if (stage_pa == 0u)
+        takeover_fail_diag(0xff6600u, 2u, ksize, app_lo, app_hi); /* Orange: does not fit */
+
+    /* 5. Stream the bundle from NAND (read-only) */
+    uint32_t written = 0u, next_mark = 0u;
+    for (uint32_t ei = 0; ei < nke && written < ksize; ei++) {
+        uint32_t base_vpn = kexts[ei].vpn_start;
+        for (uint32_t j = 0; j < kexts[ei].count4k && written < ksize; j++) {
+            uint32_t chunk = ksize - written;
+            if (chunk > 4096u) chunk = 4096u;
+            uint32_t vpn = (base_vpn < unmap_lo) ? (base_vpn + j) : unmap_lo;
+            if (ppn_read_vpn_4k(l2v, vpn, bm, (uint8_t *)(uintptr_t)(stage_pa + written), chunk) != 0)
+                takeover_fail(0x00ffffu); /* Cyan: read fail */
+            written += chunk;
+            if (written >= next_mark) {
+                nanort_progress(written, ksize);
+                next_mark = written + 0x00100000u;
+            }
+        }
+    }
+    fmc_quiesce();
+    if (written != ksize)
+        takeover_fail(0x00ffffu);
+
+    /* 6. Check the header again in place and fill in the file table */
+    const struct xbot_hdr *sh = (const struct xbot_hdr *)(uintptr_t)(stage_pa + 0x400u);
+    const struct xbot_region *sr = (const struct xbot_region *)(uintptr_t)(stage_pa + 0x400u + sizeof(struct xbot_hdr));
+    if (sh->magic != XBOT_MAGIC || sh->num_regions != nreg)
+        takeover_fail(0x0088ffu);
+    volatile uint32_t *dir = NULL;
+    for (uint32_t i = 0; i < nreg; i++) {
+        if (sr[i].dst_pa == NANORT_NRFS_PA && sr[i].copy_len >= 32u &&
+            sr[i].src_off + sr[i].copy_len <= ksize && (sr[i].src_off & 3u) == 0u) {
+            volatile uint32_t *d = (volatile uint32_t *)(uintptr_t)(stage_pa + sr[i].src_off);
+            if (d[0] == NANORT_NRFS_MAGIC) dir = d;
+        }
+    }
+    if (!dir)
+        takeover_fail(0x0088ffu);
+    dir[2] = stage_pa;          /* bundle_start */
+    dir[3] = stage_pa + ksize;  /* bundle_end */
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    n31_uboot_preinit();
+    nblog_puts("N7 JUMP ");
+    nblog_kv("stage", stage_pa);
+    nblog_kv("ksize", ksize);
+    nblog_puts("\n");
+    /* the log page is outside the bundle (checked above), so this is safe */
+    nblog_commit_dram();
+    stage_mark(ta->logo_mode, 7u, 0xf8fafcu, 0u, ta->devcolor, ta->light_bezel);
+
+    ndelay_us(5000u);
+    __asm__ volatile("dsb sy" ::: "memory");
+    __asm__ volatile("isb sy" ::: "memory");
+    ((void (*)(void))(uintptr_t)stage_pa)();
+    __builtin_unreachable();
+}
 
 __attribute__((noinline, noreturn))
 static void takeover_stage2(const struct takeover_args *ta)
@@ -2537,6 +2731,9 @@ static void takeover_stage2(const struct takeover_args *ta)
     nblog_commit_dram();
     stage_mark(ta->logo_mode, 3u, 0x14b8a6u, os_ver, ta->devcolor, ta->light_bezel);
 
+    if (ta->mode == BOOT_MODE_NANORT)
+        nanort_stage(&l2v, ta);
+
     /* 1. Build live manifest for rootfs image at 0x0be80000 */
     s_diag_hfs_rc = 0u;
     s_diag_dma_step = 0u;
@@ -2641,6 +2838,7 @@ __attribute__((used, noinline, noreturn))
 static void takeover_on_priv_stack(void)
 {
     struct takeover_args ta;
+    ta.mode            = s_boot_mode;
     ta.want_rw         = s_want_rw;
     ta.want_native     = s_want_native;
     ta.logo_mode       = s_logo_mode;
@@ -2672,7 +2870,6 @@ static void takeover(void)
     );
 }
 
-static uint8_t s_wake_buf[4096] __attribute__((aligned(32)));
 
 __attribute__((used, noinline))
 static void execute_boot_svc(void)
@@ -2707,6 +2904,7 @@ static char        s_kern_path[64];
 static uint32_t    s_kern_size;
 static uint32_t    s_free_sbs;
 static char        s_autoboot_img[48]; /* filename from /iOS/.autoboot, or "" */
+static uint32_t    s_nanort_size;      /* size of /iOS/nanort.bin, 0 if absent */
 
 /* Persistent settings (/iOS/settings.cfg) */
 static uint8_t     s_pref_rw             = 1u;
@@ -2722,6 +2920,9 @@ static uint32_t    s_accent_rgb;
 static lv_obj_t *s_view_list;
 static lv_obj_t *s_view_detail;
 static lv_obj_t *s_view_settings;
+static lv_obj_t *s_view_nanort;
+static lv_obj_t *s_nrt_meta;
+static int       s_boot_nanort;
 
 static lv_obj_t *s_det_title;
 static lv_obj_t *s_det_logo;
@@ -2937,6 +3138,7 @@ static void scan_installed_os(void)
         s_kern_in_ios_dir = 0u;
     }
     s_free_sbs = count_live_free_sbs();
+    s_nanort_size = hb_fs_exists(NANORT_PATH) ? (uint32_t)hb_fs_size(NANORT_PATH) : 0u;
 }
 
 static void format_size_str(uint32_t mb, char *out, int cap)
@@ -2961,6 +3163,7 @@ static void launch_selected_os(int idx, uint32_t logo_mode, int devcolor)
     const ios_entry_t *e = &s_imgs[idx];
     uint32_t grant_sbs = (s_free_sbs > RETAIL_RESERVE_SB) ? (s_free_sbs - RETAIL_RESERVE_SB) : 0u;
 
+    s_boot_mode      = BOOT_MODE_IOS;
     s_want_rw        = (s_pref_rw && grant_sbs > 0u) ? 1u : 0u;
     s_want_native    = s_pref_native ? 1u : 0u;
     s_logo_mode      = logo_mode;
@@ -2978,12 +3181,43 @@ static void launch_selected_os(int idx, uint32_t logo_mode, int devcolor)
     execute_boot_svc();
 }
 
+/* nanort: only ever started from its own row (never Auto-Boot). */
+static void launch_nanort(void)
+{
+    if (s_nanort_size < 0x10000u)
+        return;
+    char saved_kern[48];
+    copy_cstr(saved_kern, sizeof(saved_kern), s_kernel_name);
+    uint32_t saved_kdir = s_kern_in_ios_dir;
+
+    s_boot_mode      = BOOT_MODE_NANORT;
+    s_want_rw        = 0u;              /* no write pool is ever built in this mode */
+    s_want_native    = 1u;
+    s_logo_mode      = LOGO_MODE_VERBOSE;
+    s_light_bezel    = 0u;
+    s_devcolor       = -1;
+    s_img_in_ios_dir = 1u;
+    s_img_name[0]    = '\0';
+    copy_cstr(s_kernel_name, sizeof(s_kernel_name), NANORT_NAME);
+    s_kern_in_ios_dir = 1u;
+
+    /* Wake the NAND path through RetailOS right before the SVC, as for iOS */
+    (void)hb_fs_read(NANORT_PATH, s_wake_buf, sizeof(s_wake_buf));
+    execute_boot_svc();
+
+    /* only reached if the handoff did not happen */
+    s_boot_mode = BOOT_MODE_IOS;
+    copy_cstr(s_kernel_name, sizeof(s_kernel_name), saved_kern);
+    s_kern_in_ios_dir = saved_kdir;
+}
+
 /* ---- LVGL UI Helpers ---- */
 static void show_view(lv_obj_t *v)
 {
     if (s_view_list)     lv_obj_add_flag(s_view_list, LV_OBJ_FLAG_HIDDEN);
     if (s_view_detail)   lv_obj_add_flag(s_view_detail, LV_OBJ_FLAG_HIDDEN);
     if (s_view_settings) lv_obj_add_flag(s_view_settings, LV_OBJ_FLAG_HIDDEN);
+    if (s_view_nanort)   lv_obj_add_flag(s_view_nanort, LV_OBJ_FLAG_HIDDEN);
     if (v) lv_obj_clear_flag(v, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -3005,6 +3239,26 @@ static void on_open_settings(lv_event_t *e)
     if (s_boot_stage != 0) return;
     refresh_settings_view();
     show_view(s_view_settings);
+}
+
+static void on_nanort_row_click(lv_event_t *e)
+{
+    (void)e;
+    if (s_boot_stage != 0 || s_nanort_size == 0u) return;
+    if (s_nrt_meta) {
+        char meta[48];
+        format_size_str((s_nanort_size + 1048575u) / 1048576u, meta, sizeof(meta));
+        lv_label_set_text(s_nrt_meta, meta);
+    }
+    show_view(s_view_nanort);
+}
+
+static void on_nanort_start_click(lv_event_t *e)
+{
+    (void)e;
+    if (s_boot_stage != 0 || s_nanort_size < 0x10000u) return;
+    s_boot_nanort = 1;
+    s_boot_stage = 1;
 }
 
 static void on_os_row_click(lv_event_t *e)
@@ -3035,6 +3289,7 @@ static void on_detail_boot_click(lv_event_t *e)
         lv_obj_clear_flag(s_det_status, LV_OBJ_FLAG_HIDDEN);
     }
     s_boot_logo_override = s_pref_verbose ? LOGO_MODE_VERBOSE : LOGO_MODE_APPLE;
+    s_boot_nanort = 0;
     s_boot_stage = 1;
 }
 
@@ -3184,6 +3439,8 @@ static void refresh_list_view(void)
         lv_obj_set_style_text_font(msg, &lv_font_montserrat_14, 0);
         lv_obj_set_style_text_align(msg, LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_align(msg, LV_ALIGN_CENTER, 0, 24);
+        if (s_nanort_size)
+            make_table_row(s_list_scroll, NULL, "nanort", NULL, true, on_nanort_row_click, NULL);
         return;
     }
 
@@ -3202,6 +3459,8 @@ static void refresh_list_view(void)
     lv_obj_set_style_radius(sep, 0, 0);
     lv_obj_clear_flag(sep, LV_OBJ_FLAG_SCROLLABLE);
 
+    if (s_nanort_size)
+        make_table_row(s_list_scroll, NULL, "nanort", NULL, true, on_nanort_row_click, NULL);
     make_table_row(s_list_scroll, NULL, "Boot Settings", NULL, true, on_open_settings, NULL);
 }
 
@@ -3327,7 +3586,10 @@ static void on_frame(void)
         s_boot_stage = 2;
     } else if (s_boot_stage == 2) {
         s_boot_stage = 3;
-        launch_selected_os(s_sel_idx, s_boot_logo_override, hb_devcolor_get());
+        if (s_boot_nanort)
+            launch_nanort();
+        else
+            launch_selected_os(s_sel_idx, s_boot_logo_override, hb_devcolor_get());
     }
 }
 
@@ -3470,6 +3732,34 @@ HB_APP_ENTRY(payload_entry)
     lv_obj_set_style_text_font(sh, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_align(sh, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(sh, LV_ALIGN_TOP_MID, 0, 250);
+
+    /* ---- View 4: nanort ---- */
+    s_view_nanort = make_view_container(scr);
+    make_header(s_view_nanort, "nanort", true, on_back_to_list, NULL);
+    lv_obj_t *nt = lv_label_create(s_view_nanort);
+    lv_label_set_text(nt, "Runs one app with the\nwhole iPod memory,\ninstead of iOS.\n\n"
+                          "Nothing is written to\nthe iPod's storage.\n\n"
+                          "To come back: hold Home\nfor 2 seconds, or hold\nHome and Power.");
+    lv_obj_set_style_text_color(nt, lv_color_hex(0xc9d1d9), 0);
+    lv_obj_set_style_text_font(nt, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_align(nt, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(nt, LV_ALIGN_TOP_MID, 0, 62);
+    s_nrt_meta = lv_label_create(s_view_nanort);
+    lv_label_set_text(s_nrt_meta, "");
+    lv_obj_set_style_text_color(s_nrt_meta, lv_color_hex(0x8b949e), 0);
+    lv_obj_set_style_text_font(s_nrt_meta, &lv_font_montserrat_14, 0);
+    lv_obj_align(s_nrt_meta, LV_ALIGN_BOTTOM_MID, 0, -86);
+    lv_obj_t *nb = lv_button_create(s_view_nanort);
+    lv_obj_set_size(nb, 212, 54);
+    lv_obj_align(nb, LV_ALIGN_BOTTOM_MID, 0, -18);
+    lv_obj_set_style_bg_color(nb, lv_color_hex(0x238636), 0);
+    lv_obj_set_style_radius(nb, 14, 0);
+    lv_obj_add_event_cb(nb, on_nanort_start_click, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *nbl = lv_label_create(nb);
+    lv_label_set_text(nbl, "Start nanort");
+    lv_obj_set_style_text_color(nbl, lv_color_hex(0xffffff), 0);
+    lv_obj_set_style_text_font(nbl, &lv_font_montserrat_20, 0);
+    lv_obj_center(nbl);
 
     refresh_list_view();
     show_view(s_view_list);
