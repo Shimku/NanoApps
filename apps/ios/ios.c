@@ -2452,16 +2452,19 @@ static void takeover_stage2(const struct takeover_args *ta);
  *  - no rootfs manifest and no N31W write pool: nothing is ever written to
  *    NAND (the reads are the same read-only PPN reads iOS uses);
  *  - the bundle may be larger than xnu_ios.bin (big model files), so instead
- *    of the two fixed staging addresses it is put at the lowest 1 MiB step of
- *    DRAM that stays clear of this app (with 2 MiB margins), of everything the
- *    bundle's own stub will write (its region table), of the stub's 16 KiB
- *    page-table area and of the boot log page; all of 0x0bd00000 and up (the
+ *    of the two fixed staging addresses it is put at a 1 MiB step of DRAM
+ *    (the one leaving the biggest free block) clear of this app (with 2 MiB
+ *    margins), of everything the bundle's own stub will write (its region
+ *    table), of the stub's 16 KiB page-table area and of the boot log page;
+ *    all of 0x0bd00000 and up (the
  *    runtime's own area, frame buffer, this stack, buffers) is never used;
  *  - the good-bank bitmap is copied out of RetailOS memory first, since the
  *    bundle may be streamed over it;
  *  - the place used is written into the bundle's NRFS file table
- *    (bundle_start/bundle_end) so nanort can find its files; nanort then
- *    checks the bundle's CRC-32 before it runs anything.
+ *    (bundle_start/bundle_end) so nanort can find its files;
+ *  - the header is checked (the stub runs with the MMU off, where a bad
+ *    address would hang rather than restart) and so is the bundle's CRC-32,
+ *    before any of it runs; nanort checks the CRC again when it starts.
  * Every failure shows a colour and restarts through the watchdog, as the
  * iOS path does. */
 static uint32_t s_crc_tab[256];
@@ -2517,7 +2520,7 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
     uint32_t ftl_part_base = 0, nkf = 0, nke = 0;
     uint64_t ksize64 = 0;
     if (fs_find_file(l2v, "iOS", ta->kern_name, &ftl_part_base, &ksize64, kfexts, 1360u, &nkf) != 0 ||
-        ksize64 < 0x10000u || ksize64 > (uint64_t)(NANORT_HI_PA - NANORT_LO_PA))
+        ksize64 < 0x2000u || ksize64 > (uint64_t)(NANORT_HI_PA - NANORT_LO_PA))
         takeover_fail(0xff00ffu); /* Magenta: file lookup fail / bad size */
     if (translate_fexts_append(l2v, ftl_part_base, 0u, kfexts, nkf, kexts, 2048u, &nke) != 0 || nke == 0u)
         takeover_fail(0xaa00ffu); /* Purple: L2V translate fail */
@@ -2570,7 +2573,14 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
     app_lo = (app_lo > 0x00200000u) ? app_lo - 0x00200000u : 0u;
     app_hi += 0x00200000u;
 
-    uint32_t stage_pa = 0u;
+    /* Of the places that fit, take the one that leaves nanort the biggest
+     * single free block (below it down to the image, or above it). */
+    uint32_t img_end = NANORT_LO_PA;
+    for (uint32_t i = 0; i < nreg; i++) {
+        uint32_t end = rg[i].dst_pa + rg[i].copy_len + rg[i].zero_len;
+        if (rg[i].dst_pa < NANORT_HI_PA && end > img_end) img_end = end;
+    }
+    uint32_t stage_pa = 0u, best_room = 0u;
     for (uint32_t cand = NANORT_LO_PA; cand + ksize <= NANORT_HI_PA && cand >= NANORT_LO_PA; cand += 0x00100000u) {
         if (ranges_overlap(cand, ksize, app_lo, app_hi - app_lo)) continue;
         if (ranges_overlap(cand, ksize, NBLOG_PA, 0x1000u)) continue;
@@ -2580,8 +2590,13 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
             if (ranges_overlap(cand, ksize, rg[i].dst_pa, rg[i].copy_len + rg[i].zero_len))
                 clash = 1;
         if (clash) continue;
-        stage_pa = cand;
-        break;
+        uint32_t below = (cand > img_end) ? cand - img_end : 0u;
+        uint32_t above = NANORT_HI_PA - (cand + ksize);
+        uint32_t room = (below > above) ? below : above;
+        if (stage_pa == 0u || room > best_room) {
+            stage_pa = cand;
+            best_room = room;
+        }
     }
     nblog_puts("N6 PLACE ");
     nblog_kv("app_lo", app_lo);
@@ -3224,7 +3239,7 @@ static void launch_selected_os(int idx, uint32_t logo_mode, int devcolor)
 /* nanort: only ever started from its own row (never Auto-Boot). */
 static void launch_nanort(void)
 {
-    if (s_nanort_size < 0x10000u)
+    if (s_nanort_size < 0x2000u)
         return;
     char saved_kern[48];
     copy_cstr(saved_kern, sizeof(saved_kern), s_kernel_name);
@@ -3296,7 +3311,7 @@ static void on_nanort_row_click(lv_event_t *e)
 static void on_nanort_start_click(lv_event_t *e)
 {
     (void)e;
-    if (s_boot_stage != 0 || s_nanort_size < 0x10000u) return;
+    if (s_boot_stage != 0 || s_nanort_size < 0x2000u) return;
     s_boot_nanort = 1;
     s_boot_stage = 1;
 }
