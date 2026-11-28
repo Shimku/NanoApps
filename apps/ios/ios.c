@@ -2464,6 +2464,21 @@ static void takeover_stage2(const struct takeover_args *ta);
  *    checks the bundle's CRC-32 before it runs anything.
  * Every failure shows a colour and restarts through the watchdog, as the
  * iOS path does. */
+static uint32_t s_crc_tab[256];
+
+static uint32_t nanort_crc32(const uint8_t *p, uint32_t n, uint32_t c)
+{
+    if (!s_crc_tab[1])
+        for (uint32_t i = 0; i < 256u; i++) {
+            uint32_t v = i;
+            for (int k = 0; k < 8; k++) v = (v & 1u) ? 0xedb88320u ^ (v >> 1) : v >> 1;
+            s_crc_tab[i] = v;
+        }
+    c = ~c;
+    while (n--) c = s_crc_tab[(c ^ *p++) & 0xffu] ^ (c >> 8);
+    return ~c;
+}
+
 static int ranges_overlap(uint32_t a, uint32_t alen, uint32_t b, uint32_t blen)
 {
     return a < b + blen && b < a + alen;
@@ -2527,6 +2542,18 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
     if (xh->magic != XBOT_MAGIC || nreg == 0u || nreg > 32u)
         takeover_fail(0x0088ffu); /* Blue: not an XBOT bundle */
     const struct xbot_region *rg = (const struct xbot_region *)(uintptr_t)(head + 0x400u + sizeof(struct xbot_hdr));
+    /* The stub copies with word stores while the MMU is off, where a bad
+     * address hangs instead of restarting: refuse anything odd here. */
+    for (uint32_t i = 0; i < nreg; i++) {
+        uint32_t end = rg[i].dst_pa + rg[i].copy_len + rg[i].zero_len;
+        if (((rg[i].dst_pa | rg[i].src_off | rg[i].copy_len | rg[i].zero_len) & 3u) ||
+            rg[i].dst_pa < NANORT_LO_PA || end > 0x0c000000u || end < rg[i].dst_pa ||
+            rg[i].src_off > ksize || rg[i].copy_len > ksize - rg[i].src_off)
+            takeover_fail(0x0088ffu);
+    }
+    if (xh->entry_pa < NANORT_LO_PA || xh->entry_pa >= NANORT_HI_PA || (xh->entry_pa & 3u) ||
+        xh->top_pa < NANORT_HI_PA || xh->top_pa > 0x0c000000u - 0x4000u || (xh->top_pa & 0x3fffu))
+        takeover_fail(0x0088ffu);
 
     /* 4. Choose where to put the bundle */
     uint32_t syms[6] = {
@@ -2601,6 +2628,19 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
     }
     if (!dir)
         takeover_fail(0x0088ffu);
+    /* Check the whole bundle (CRC-32 written by pack.py, the table itself
+     * excluded) before any of it runs. */
+    {
+        uint32_t doff = dir[6], dsz = dir[7];
+        if (doff > ksize || dsz > ksize - doff || dsz < 32u)
+            takeover_fail(0x0088ffu);
+        nanort_progress(0u, 1u);
+        uint32_t c = nanort_crc32((const uint8_t *)(uintptr_t)stage_pa, doff, 0u);
+        c = nanort_crc32((const uint8_t *)(uintptr_t)(stage_pa + doff + dsz), ksize - doff - dsz, c);
+        if (c != dir[5])
+            takeover_fail_diag(0xffff00u, 3u, c, dir[5], ksize); /* Yellow: bundle damaged */
+        nanort_progress(1u, 1u);
+    }
     dir[2] = stage_pa;          /* bundle_start */
     dir[3] = stage_pa + ksize;  /* bundle_end */
     __asm__ volatile("dsb sy" ::: "memory");
