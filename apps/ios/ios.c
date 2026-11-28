@@ -2463,6 +2463,10 @@ static void takeover_stage2(const struct takeover_args *ta);
  *    runtime's own area, frame buffer, this stack, buffers) is never used;
  *  - the good-bank bitmap is copied out of RetailOS memory first, since the
  *    bundle may be streamed over it;
+ *  - if no single block fits (a big bundle while this app sits in the
+ *    middle of memory), the head goes where the whole bundle will end up,
+ *    as far as this app, and the rest to another free block; nanort joins
+ *    the pieces once this app is gone (nanort_place, ".nanort-split");
  *  - the place used is written into the bundle's NRFS file table
  *    (bundle_start/bundle_end) so nanort can find its files;
  *  - the header is checked (the stub runs with the MMU off, where a bad
@@ -2503,6 +2507,67 @@ static void nanort_progress(uint32_t done, uint32_t total)
         }
     __asm__ volatile("dsb sy" ::: "memory");
     lcd_push_fb_sync(PHYS_FB);
+}
+
+/* Where to put a nanort bundle of ksize bytes while this app still runs.
+ * First choice: one free block (1 MiB steps) clear of the app (with its
+ * margins), of everything the stub writes (regions, its 16 KiB page table)
+ * and leaving nanort the biggest free block. If no single block fits (a big
+ * bundle with the app in the middle of memory): the final place only has to
+ * avoid what the stub writes; its head (at least min_head bytes, everything
+ * the stub copies) goes there up to the app, and the rest to any free 1 MiB
+ * step clear of the app, the head and the stub's writes. nanort moves the
+ * rest next to the head once this app is gone (nr_bundle_gather).
+ * Returns 0 if nothing fits; *head == ksize and *rest_pa == 0 for one piece. */
+static int nanort_place(uint32_t ksize, uint32_t min_head, const struct xbot_region *rg, uint32_t nreg,
+                        uint32_t top_pa, uint32_t app_lo, uint32_t app_hi,
+                        uint32_t *stage, uint32_t *head, uint32_t *rest_pa)
+{
+    uint32_t img_end = NANORT_LO_PA;
+    for (uint32_t i = 0; i < nreg; i++) {
+        uint32_t end = rg[i].dst_pa + rg[i].copy_len + rg[i].zero_len;
+        if (rg[i].dst_pa < NANORT_HI_PA && end > img_end) img_end = end;
+    }
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t best = 0u, best_room = 0u, best_head = 0u, best_rest = 0u;
+        for (uint32_t cand = NANORT_LO_PA; cand + ksize <= NANORT_HI_PA && cand >= NANORT_LO_PA; cand += 0x00100000u) {
+            if (ranges_overlap(cand, ksize, top_pa, 0x4000u)) continue;
+            int clash = 0;
+            for (uint32_t i = 0; i < nreg && !clash; i++)
+                if (ranges_overlap(cand, ksize, rg[i].dst_pa, rg[i].copy_len + rg[i].zero_len))
+                    clash = 1;
+            if (clash) continue;
+            uint32_t h = ksize, rp = 0u;
+            if (ranges_overlap(cand, ksize, app_lo, app_hi - app_lo)) {
+                if (pass == 0 || cand >= app_lo) continue;
+                h = (app_lo - cand) & ~0xfffu;
+                if (h < min_head || h >= ksize) continue;
+                uint32_t rest = ksize - h;
+                for (uint32_t t = NANORT_LO_PA; t + rest <= NANORT_HI_PA && t >= NANORT_LO_PA; t += 0x00100000u) {
+                    if (ranges_overlap(t, rest, app_lo, app_hi - app_lo) ||
+                        ranges_overlap(t, rest, cand, h) ||
+                        ranges_overlap(t, rest, top_pa, 0x4000u)) continue;
+                    int c2 = 0;
+                    for (uint32_t i = 0; i < nreg && !c2; i++)
+                        if (ranges_overlap(t, rest, rg[i].dst_pa, rg[i].copy_len + rg[i].zero_len))
+                            c2 = 1;
+                    if (!c2) { rp = t; break; }
+                }
+                if (!rp) continue;
+            }
+            uint32_t below = (cand > img_end) ? cand - img_end : 0u;
+            uint32_t above = NANORT_HI_PA - (cand + ksize);
+            uint32_t room = (below > above) ? below : above;
+            if (best == 0u || room > best_room) {
+                best = cand; best_room = room; best_head = h; best_rest = rp;
+            }
+        }
+        if (best) {
+            *stage = best; *head = best_head; *rest_pa = best_rest;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 extern void lv_app_main(void);
@@ -2550,13 +2615,16 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
     const struct xbot_region *rg = (const struct xbot_region *)(uintptr_t)(head + 0x400u + sizeof(struct xbot_hdr));
     /* The stub copies with word stores while the MMU is off, where a bad
      * address hangs instead of restarting: refuse anything odd here. */
+    uint32_t min_head = 0u;   /* everything the stub copies must be in the head */
     for (uint32_t i = 0; i < nreg; i++) {
         uint32_t end = rg[i].dst_pa + rg[i].copy_len + rg[i].zero_len;
         if (((rg[i].dst_pa | rg[i].src_off | rg[i].copy_len | rg[i].zero_len) & 3u) ||
             rg[i].dst_pa < NANORT_LO_PA || end > 0x0c000000u || end < rg[i].dst_pa ||
             rg[i].src_off > ksize || rg[i].copy_len > ksize - rg[i].src_off)
             takeover_fail(0x0088ffu);
+        if (rg[i].src_off + rg[i].copy_len > min_head) min_head = rg[i].src_off + rg[i].copy_len;
     }
+    min_head = (min_head + 0xfffu) & ~0xfffu;
     if (xh->entry_pa < NANORT_LO_PA || xh->entry_pa >= NANORT_HI_PA || (xh->entry_pa & 3u) ||
         xh->top_pa < NANORT_HI_PA || xh->top_pa > 0x0c000000u - 0x4000u || (xh->top_pa & 0x3fffu))
         takeover_fail(0x0088ffu);
@@ -2576,40 +2644,22 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
     app_lo = (app_lo > 0x00200000u) ? app_lo - 0x00200000u : 0u;
     app_hi += 0x00200000u;
 
-    /* Of the places that fit, take the one that leaves nanort the biggest
-     * single free block (below it down to the image, or above it). */
-    uint32_t img_end = NANORT_LO_PA;
-    for (uint32_t i = 0; i < nreg; i++) {
-        uint32_t end = rg[i].dst_pa + rg[i].copy_len + rg[i].zero_len;
-        if (rg[i].dst_pa < NANORT_HI_PA && end > img_end) img_end = end;
-    }
-    uint32_t stage_pa = 0u, best_room = 0u;
-    for (uint32_t cand = NANORT_LO_PA; cand + ksize <= NANORT_HI_PA && cand >= NANORT_LO_PA; cand += 0x00100000u) {
-        if (ranges_overlap(cand, ksize, app_lo, app_hi - app_lo)) continue;
-        if (ranges_overlap(cand, ksize, xh->top_pa, 0x4000u)) continue;
-        int clash = 0;
-        for (uint32_t i = 0; i < nreg && !clash; i++)
-            if (ranges_overlap(cand, ksize, rg[i].dst_pa, rg[i].copy_len + rg[i].zero_len))
-                clash = 1;
-        if (clash) continue;
-        uint32_t below = (cand > img_end) ? cand - img_end : 0u;
-        uint32_t above = NANORT_HI_PA - (cand + ksize);
-        uint32_t room = (below > above) ? below : above;
-        if (stage_pa == 0u || room > best_room) {
-            stage_pa = cand;
-            best_room = room;
-        }
-    }
+    uint32_t stage_pa = 0u, head_len = 0u, rest_pa = 0u;
+    if (!nanort_place(ksize, min_head, rg, nreg, xh->top_pa, app_lo, app_hi, &stage_pa, &head_len, &rest_pa))
+        stage_pa = 0u;
     nblog_puts("N6 PLACE ");
     nblog_kv("app_lo", app_lo);
     nblog_kv("app_hi", app_hi);
     nblog_kv("stage", stage_pa);
+    nblog_kv("head", head_len);
+    nblog_kv("rest", rest_pa);
     nblog_puts("\n");
     nblog_commit_dram();
     if (stage_pa == 0u)
         takeover_fail_diag(0xff6600u, 2u, ksize, app_lo, app_hi); /* Orange: does not fit */
     /* A big bundle may cover the boot log page; stop writing the log then. */
-    if (ranges_overlap(stage_pa, ksize, NBLOG_PA, 0x1000u))
+    if (ranges_overlap(stage_pa, head_len, NBLOG_PA, 0x1000u) ||
+        (rest_pa && ranges_overlap(rest_pa, ksize - head_len, NBLOG_PA, 0x1000u)))
         s_nblog_off = 1u;
 
     /* 5. Stream the bundle from NAND (read-only) */
@@ -2620,7 +2670,10 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
             uint32_t chunk = ksize - written;
             if (chunk > 4096u) chunk = 4096u;
             uint32_t vpn = (base_vpn < unmap_lo) ? (base_vpn + j) : unmap_lo;
-            if (ppn_read_vpn_4k(l2v, vpn, bm, (uint8_t *)(uintptr_t)(stage_pa + written), chunk) != 0)
+            /* the head goes to stage_pa, the rest (if any) to rest_pa;
+             * head_len is a 4 KiB multiple, so no chunk is cut in two */
+            uint32_t dst = (written < head_len) ? stage_pa + written : rest_pa + (written - head_len);
+            if (ppn_read_vpn_4k(l2v, vpn, bm, (uint8_t *)(uintptr_t)dst, chunk) != 0)
                 takeover_fail(0x00ffffu); /* Cyan: read fail */
             written += chunk;
             if (written >= next_mark) {
@@ -2641,7 +2694,7 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
     volatile uint32_t *dir = NULL;
     for (uint32_t i = 0; i < nreg; i++) {
         if (sr[i].dst_pa == NANORT_NRFS_PA && sr[i].copy_len >= 32u &&
-            sr[i].src_off + sr[i].copy_len <= ksize && (sr[i].src_off & 3u) == 0u) {
+            sr[i].src_off + sr[i].copy_len <= head_len && (sr[i].src_off & 3u) == 0u) {
             volatile uint32_t *d = (volatile uint32_t *)(uintptr_t)(stage_pa + sr[i].src_off);
             if (d[0] == NANORT_NRFS_MAGIC) dir = d;
         }
@@ -2652,17 +2705,33 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
      * excluded) before any of it runs. */
     {
         uint32_t doff = dir[6], dsz = dir[7];
-        if (doff > ksize || dsz > ksize - doff || dsz < 32u)
+        if (doff > ksize || dsz > ksize - doff || dsz < 32u || doff + dsz > head_len)
             takeover_fail(0x0088ffu);
         nanort_progress(0u, 1u);
         uint32_t c = nanort_crc32((const uint8_t *)(uintptr_t)stage_pa, doff, 0u);
-        c = nanort_crc32((const uint8_t *)(uintptr_t)(stage_pa + doff + dsz), ksize - doff - dsz, c);
+        c = nanort_crc32((const uint8_t *)(uintptr_t)(stage_pa + doff + dsz), head_len - doff - dsz, c);
+        if (head_len < ksize)
+            c = nanort_crc32((const uint8_t *)(uintptr_t)rest_pa, ksize - head_len, c);
         if (c != dir[5])
             takeover_fail_diag(0xffff00u, 3u, c, dir[5], ksize); /* Yellow: bundle damaged */
         nanort_progress(1u, 1u);
     }
     dir[2] = stage_pa;          /* bundle_start */
-    dir[3] = stage_pa + ksize;  /* bundle_end */
+    dir[3] = stage_pa + ksize;  /* bundle_end (once nanort has joined the pieces) */
+    if (head_len < ksize) {
+        /* two pieces: tell nanort through the last entry, ".nanort-split"
+         * (bundles from before this have none and are never split) */
+        uint32_t n = dir[1];
+        if (n == 0u || 32u + 64u * n > dir[7])
+            takeover_fail(0x0088ffu);
+        volatile uint32_t *e = dir + 8u + 16u * (n - 1u);
+        static const char want[] = ".nanort-split";
+        for (unsigned k = 0; k < sizeof(want); k++)
+            if (((volatile const char *)e)[k] != want[k])
+                takeover_fail_diag(0xff6600u, 4u, ksize, app_lo, app_hi); /* Orange: does not fit */
+        e[14] = head_len;       /* off: bytes in the head */
+        e[15] = rest_pa;        /* size: where the rest is */
+    }
     __asm__ volatile("dsb sy" ::: "memory");
 
     n31_uboot_preinit();
