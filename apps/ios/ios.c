@@ -2576,15 +2576,99 @@ static int nanort_place(uint32_t ksize, uint32_t min_head, const struct xbot_reg
 
 extern void lv_app_main(void);
 
+/* ---- Linux: a read-only map of the iPod's data volume ----
+ * Linux has its own strictly read-only flash driver (n31/linux, mach-nano7
+ * nand.c in iOSOniPodNano). Like the iOS kernel it cannot walk the live
+ * translation tables, so before the handoff this writes the same N31N v1
+ * map as build_live_manifest(), but for the whole volume (FAT32 or HFS+)
+ * instead of one image file, with the good-bank map in its header. Nothing
+ * is written to the flash here; on any problem the map is left out
+ * (magic 0) and Linux starts without storage. Returns the number of runs,
+ * or a negative step number. */
+#define LINUX_MAP_MAX_RUNS  32000u   /* the Linux driver's limit */
+
+static int is_linux_name(const char *n)
+{
+    const char *l = LINUX_NAME;
+    while (*n && *n == *l) { n++; l++; }
+    return *n == '\0' && *l == '\0';
+}
+
+static int linux_volume_map(const struct l2v_ctx *c, uint32_t ftl_part_base)
+{
+    struct n31_nand_manifest_hdr *hdr = (struct n31_nand_manifest_hdr *)(uintptr_t)MANIFEST_PHYS;
+    struct n31_nand_extent *exts = (struct n31_nand_extent *)(uintptr_t)(MANIFEST_PHYS + sizeof(*hdr));
+    uint8_t *sec = (uint8_t *)(uintptr_t)TAKEOVER_SEC_BUF;
+    uint64_t vol_bytes = 0u;
+    uint32_t nexts = 0u;
+
+    hdr->magic = 0u;
+    if (ftl_read_4k(c, ftl_part_base, sec) != 0)
+        return -1;
+    if (sec[510] == 0x55u && sec[511] == 0xAAu && sec[82] == 'F' && sec[83] == 'A' &&
+        sec[84] == 'T' && sec[85] == '3' && sec[86] == '2') {
+        uint32_t bps = rd_le16(sec + 11), tot = rd_le16(sec + 19);
+        if (tot == 0u)
+            tot = rd_le32(sec + 32);
+        if (bps >= 512u && bps <= 4096u && (bps & (bps - 1u)) == 0u)
+            vol_bytes = (uint64_t)bps * tot;
+    } else if (rd_be16(sec + 1024) == 0x482bu || rd_be16(sec + 1024) == 0x4858u) {
+        uint32_t bsz = rd_be32(sec + 1024 + 0x28), tot = rd_be32(sec + 1024 + 0x2c);
+        if (bsz >= 512u && (bsz & (bsz - 1u)) == 0u)
+            vol_bytes = (uint64_t)bsz * tot;
+    }
+    if (vol_bytes < 4096u || vol_bytes / 4096u > 0x00800000u)  /* up to 32 GiB */
+        return -2;
+    struct hfs_fext whole = { 0u, (uint32_t)(vol_bytes / 4096u), 0u };
+    if (translate_fexts_append(c, ftl_part_base, 0u, &whole, 1u, exts,
+                               LINUX_MAP_MAX_RUNS, &nexts) != 0 || nexts == 0u)
+        return -3;
+    uint32_t ti = 0u;
+    while (ti < nexts && exts[ti].vpn_start >= c->unmap_lo)
+        ti++;
+    if (ti == nexts)
+        return -4;
+    uint32_t mc = 0xffffffffu;
+    mc = crc32_update(mc, hdr->good_bank_bm, sizeof(hdr->good_bank_bm));
+    mc = crc32_update(mc, (const uint8_t *)exts, nexts * sizeof(*exts));
+    hdr->version          = N31N_VER;
+    hdr->total_sectors512 = (uint32_t)(vol_bytes / 512u);
+    hdr->num_extents      = nexts;
+    hdr->vblk_pages       = c->vblk_pages;
+    hdr->sects_per_page   = c->sects_per_page;
+    hdr->die_blocks       = c->die_blocks;
+    hdr->unmapped_vpn     = c->unmap_lo;
+    hdr->crc32            = ~mc;
+    hdr->test_vpn         = exts[ti].vpn_start;
+    hdr->test_ftl_lba     = exts[ti].ftl_lba0;
+    hdr->flags            = 1u;     /* check every sector's FTL tag */
+    hdr->magic            = N31N_MAGIC;
+    return (int)nexts;
+}
+
 __attribute__((noinline, noreturn))
 static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *ta)
 {
-    /* 1. Private copy of the good-bank bitmap (MANIFEST_PHYS is unused in this mode) */
+    /* 1. Private copy of the good-bank bitmap (MANIFEST_PHYS is unused in this
+     * mode, except by Linux, which gets the v1 map there: its header holds
+     * the bitmap, so the copy goes to the header's place for it). */
     uint32_t bm_bytes = l2v->die_blocks * l2v->bm_stride;
     if (bm_bytes == 0u || bm_bytes > MANIFEST_MAX_BYTES)
         takeover_fail_diag(0xff6600u, 1u, bm_bytes, 0u, 0u);
-    copy_mem((void *)(uintptr_t)MANIFEST_PHYS, l2v->bitmap, bm_bytes);
-    const uint8_t *bm = (const uint8_t *)(uintptr_t)MANIFEST_PHYS;
+    int lnx_v1 = is_linux_name(ta->kern_name) &&
+                 l2v->die_blocks <= 1088u && l2v->num_ces == 2u && l2v->dies_per_ce == 2u &&
+                 l2v->num_banks == 4u && l2v->bm_stride == 1u && l2v->sects_per_page == 4u &&
+                 l2v->page_bits == 8u && l2v->block_bits == 11u && l2v->row_addr_bytes == 4u &&
+                 l2v->full_addr_bytes == 8u && l2v->ce_map[0] == 0u && l2v->ce_map[1] == 1u;
+    uint8_t *bm_dst = lnx_v1
+        ? ((struct n31_nand_manifest_hdr *)(uintptr_t)MANIFEST_PHYS)->good_bank_bm
+        : (uint8_t *)(uintptr_t)MANIFEST_PHYS;
+    if (lnx_v1) {
+        ((struct n31_nand_manifest_hdr *)(uintptr_t)MANIFEST_PHYS)->magic = 0u;
+        zero_mem(bm_dst, 1088u);
+    }
+    copy_mem(bm_dst, l2v->bitmap, bm_bytes);
+    const uint8_t *bm = bm_dst;
 
     /* 2. Find /iOS/nanort.bin and translate its extents (read-only) */
     struct hfs_fext *kfexts = (struct hfs_fext *)(uintptr_t)TAKEOVER_FEXT_BUF;
@@ -2604,6 +2688,16 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
     nblog_puts("\n");
     nblog_commit_dram();
     stage_mark(ta->logo_mode, 5u, 0x84cc16u, 0u, ta->devcolor, ta->light_bezel);
+
+    /* 2b. Linux: the read-only volume map, while the iPod software's
+     * translation tables are still in memory (the bundle may cover them) */
+    if (lnx_v1) {
+        int runs = linux_volume_map(l2v, ftl_part_base);
+        nblog_puts("N5L VOLMAP ");
+        nblog_kv("runs", (uint32_t)runs);
+        nblog_puts("\n");
+        nblog_commit_dram();
+    }
 
     /* 3. Read the first 4 KiB (stub + XBOT header) into scratch and check it */
     uint8_t *head = (uint8_t *)(uintptr_t)TAKEOVER_SEC_BUF;
@@ -3938,7 +4032,7 @@ HB_APP_ENTRY(payload_entry)
     /* ---- View 5: Linux ---- */
     s_view_linux = make_runtime_view(scr, "Linux",
                           "Starts Linux instead of\niOS (a test: a shell on\nthe screen and touch).\n\n"
-                          "Nothing is written to\nthe iPod's storage.\n\n"
+                          "It can read the iPod's\nfiles but never write.\n\n"
                           "To come back: hold Home\nfor 2 seconds, or hold\nHome and Power.",
                           "Start Linux", on_linux_start_click, &s_lnx_meta);
 
