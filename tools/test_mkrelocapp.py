@@ -1,4 +1,4 @@
-"""mkrelocapp.py: the default output is unchanged, --all-alloc and --pad-sectors are opt-in."""
+"""mkrelocapp.py: the default output is unchanged and --all-alloc is opt-in."""
 from pathlib import Path
 import shutil
 import struct
@@ -75,12 +75,6 @@ class CxxImageTests(unittest.TestCase):
         self.assertIn(offset, result['relocs'])
         word = struct.unpack_from('<I', result['image'], offset)[0]
         self.assertLess(word & ~1, result['span'])
-
-    def test_pad_sectors_makes_the_file_a_whole_number_of_sectors(self):
-        result = self.run_tool('pad.hbapp', '--all-alloc', '--pad-sectors')
-        self.assertEqual(result['size'] % 4096, 0)
-        plain = self.run_tool('nopad.hbapp', '--all-alloc')
-        self.assertEqual(plain['relocs'], result['relocs'])
 
 
 if __name__ == '__main__':

@@ -19,7 +19,7 @@
 #     HB_FPU ?= neon
 #     CHECK_NO_THUMB_FP ?= 0  (1 = reject VFP/NEON in every Thumb region)
 #     THUMB_FP_ALLOW ?=       (diagnostic-only exact function allowlist)
-#     MKRELOC_FLAGS ?=        (extra mkrelocapp.py flags for surface apps, e.g. --all-alloc --pad-sectors for C++)
+#     MKRELOC_FLAGS ?=        (extra mkrelocapp.py flags for surface apps, e.g. --all-alloc for C++)
 
 SDK_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 REPO_DIR := $(abspath $(SDK_DIR)/..)

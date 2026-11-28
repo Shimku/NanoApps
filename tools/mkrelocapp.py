@@ -14,7 +14,7 @@ Only R_ARM_ABS32 relocations against allocated sections are emitted; PC-relative
 branch relocs (THM_CALL/JUMP24) are intra-blob and need no fixup. The blob must
 have NO undefined symbols (fully self-contained — fold in libgcc).
 
-Usage: mkrelocapp.py [--all-alloc] [--pad-sectors] <in.elf> <out.hbapp> [entry_symbol]
+Usage: mkrelocapp.py [--all-alloc] <in.elf> <out.hbapp> [entry_symbol]
 
 --all-alloc also copies the other allocated sections with contents (.init_array,
 .fini_array, .ARM.exidx, ...) into the image instead of only PROGBITS ones; a C++
@@ -22,8 +22,6 @@ app needs its .init_array (its entry runs the constructors) and .ARM.exidx
 (unwind tables). It also rebases R_ARM_TARGET1 words (the .init_array entries),
 accepts the Thumb to ARM tail-call veneer, and refuses relocation types it does
 not know. Without it the output is as before, byte for byte.
-
---pad-sectors pads the image with zeros so the file is a whole number of 4096-byte sectors.
 """
 import sys, struct
 try:
@@ -54,7 +52,7 @@ R_ARM_PCREL_OK = {0, 3, 10, 28, 29, 30, 42, 102, 103}   # NONE REL32 THM_CALL CA
 MAGIC = 0x31_4C_52_48  # 'HRL1' little-endian
 
 
-def main(in_path, out_path, entry_sym="hb_blob_main", all_alloc=False, pad_sectors=False):
+def main(in_path, out_path, entry_sym="hb_blob_main", all_alloc=False):
     with open(in_path, "rb") as f:
         elf = ELFFile(f)
 
@@ -165,15 +163,6 @@ def main(in_path, out_path, entry_sym="hb_blob_main", all_alloc=False, pad_secto
                 sys.exit(f"error: reloc offset {off:#x} outside image")
 
     align = 16
-    if pad_sectors:
-        # make the file a whole number of 4096-byte sectors by padding the image with zeros: the loader reads
-        # the file to the TOP of its block, so a read that fills a whole last sector cannot run past the block.
-        # The padding only covers the start of .bss (zeroed anyway) or extends the span.
-        total = 24 + progbits_end + 4 * len(reloc_offs)
-        pad = (-total) % 4096
-        image.extend(b"\0" * pad)
-        progbits_end += pad
-        span = max(span, progbits_end)
     hdr = struct.pack("<IIIIII", MAGIC, entry_off, progbits_end, span,
                       len(reloc_offs), align)
     body = b"".join(struct.pack("<I", o) for o in reloc_offs)
@@ -189,8 +178,7 @@ def main(in_path, out_path, entry_sym="hb_blob_main", all_alloc=False, pad_secto
 if __name__ == "__main__":
     args = sys.argv[1:]
     all_alloc = "--all-alloc" in args
-    pad_sectors = "--pad-sectors" in args
-    args = [a for a in args if a not in ("--all-alloc", "--pad-sectors")]
+    args = [a for a in args if a not in ("--all-alloc",)]
     if len(args) < 2:
         sys.exit(__doc__)
-    main(args[0], args[1], args[2] if len(args) > 2 else "hb_blob_main", all_alloc, pad_sectors)
+    main(args[0], args[1], args[2] if len(args) > 2 else "hb_blob_main", all_alloc)
