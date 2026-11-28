@@ -167,6 +167,8 @@ include ../../sdk/hb_app.mk
 - **`GL_SURFACE := 1`**: render 3D with OpenGL ES 1.1. Implement `gl_app_init()` and `gl_app_frame(w, h, frame)` (see [`apps/opengl`](apps/opengl/opengl.c)).
 - **`RAW_SURFACE := 1`**: draw pixels straight into the framebuffer for fast immediate-mode apps and games. Implement `hb_raw_init(w, h)` and `hb_raw_frame(touch)` (see [`apps/paint`](apps/paint/paint.c)).
 
+A C++ app should pass `MKRELOC_FLAGS := --all-alloc` so mkrelocapp keeps `.init_array`; without the flag the table is dropped with no warning and global constructors never run, and the app still has to call the entries between `__init_array_start` and `__init_array_end` itself because there is no C runtime.
+
 LVGL widget apps have a budget of roughly 150 to 200 widgets each; dense grids should render to a canvas (see Paint, Elements, and the canvas-based games).
 
 Optional iOS game ports live under `ports/`. Run `python3 tools/build_ios_game.py --help` to prepare a matching original IPA and build an app bundle.
