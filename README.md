@@ -167,6 +167,8 @@ include ../../sdk/hb_app.mk
 - **`GL_SURFACE := 1`**: render 3D with OpenGL ES 1.1. Implement `gl_app_init()` and `gl_app_frame(w, h, frame)` (see [`apps/opengl`](apps/opengl/opengl.c)).
 - **`RAW_SURFACE := 1`**: draw pixels straight into the framebuffer for fast immediate-mode apps and games. Implement `hb_raw_init(w, h)` and `hb_raw_frame(touch)` (see [`apps/paint`](apps/paint/paint.c)).
 
+A `RAW_SURFACE` app can also link a library built by another toolchain: its `Makefile` sets `SRCS` to a small C shim and appends the library to `LDLIBS` after including `hb_app.mk`, and the library must use `+no-movt` style absolute relocations only (the relocator rebases absolute words). PocketJS does this for Rust MicroTS apps in [`programs/nano7g`](https://github.com/pocket-nexus/pocketjs/tree/main/programs/nano7g).
+
 LVGL widget apps have a budget of roughly 150 to 200 widgets each; dense grids should render to a canvas (see Paint, Elements, and the canvas-based games).
 
 Optional iOS game ports live under `ports/`. Run `python3 tools/build_ios_game.py --help` to prepare a matching original IPA and build an app bundle.
