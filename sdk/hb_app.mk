@@ -19,6 +19,7 @@
 #     HB_FPU ?= neon
 #     CHECK_NO_THUMB_FP ?= 0  (1 = reject VFP/NEON in every Thumb region)
 #     THUMB_FP_ALLOW ?=       (diagnostic-only exact function allowlist)
+#     MKRELOC_FLAGS ?=        (extra mkrelocapp.py flags for surface apps; --all-alloc for C++)
 
 SDK_DIR := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 REPO_DIR := $(abspath $(SDK_DIR)/..)
@@ -254,6 +255,11 @@ ifeq ($(RELOC),1)
   RELOC_LDFLAGS := $(HB_ARCH_FLAGS) -nostdlib \
                    -Wl,--gc-sections -Wl,--build-id=none \
                    -Wl,-q -Wl,-e,payload_entry -Wl,-Ttext,0
+  # With --all-alloc the .init_array section is copied into the image. ld puts it
+  # on the next 64 KiB page after the code, so use 4 KiB pages to keep the gap out.
+  ifneq (,$(findstring --all-alloc,$(MKRELOC_FLAGS)))
+    RELOC_LDFLAGS += -Wl,-z,max-page-size=4096
+  endif
   APP_OUT := $(BUILD)/$(APP_NAME).hbapp
 else
   APP_OUT := $(BUILD)/$(APP_NAME).bin
@@ -302,7 +308,7 @@ $(BUILD)/$(APP_NAME).reloc.elf: $(SRCS) $(SDK_SRCS) $(LDLIBS_LVGL) $(wildcard $(
 	@$(SIZE) $@
 
 $(BUILD)/$(APP_NAME).hbapp: $(BUILD)/$(APP_NAME).reloc.elf
-	$(PYTHON) $(REPO_DIR)/tools/mkrelocapp.py $< $@ payload_entry
+	$(PYTHON) $(REPO_DIR)/tools/mkrelocapp.py $(MKRELOC_FLAGS) $< $@ payload_entry
 	@echo "=== $@ ===" && wc -c $@
 
 inspect: $(BUILD)/$(APP_NAME).elf
