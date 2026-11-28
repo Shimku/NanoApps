@@ -2994,6 +2994,7 @@ static lv_obj_t *s_det_status;
 
 static lv_obj_t *s_set_auto_val;
 static lv_obj_t *s_set_sw_verbose;
+static lv_obj_t *s_set_sw_save;
 static lv_obj_t *s_set_sw_bypass;
 
 static uint32_t count_live_free_sbs(void)
@@ -3049,6 +3050,9 @@ static void load_settings(void)
                 s_pref_verbose = (buf[i + 2u] != '0') ? 1u : 0u;
             if (buf[i] == 'b' && buf[i + 1u] == '=')
                 s_pref_bypass_disable = (buf[i + 2u] != '0') ? 1u : 0u;
+            /* w=0: never write to flash (iOS changes stay in RAM, lost at shutdown) */
+            if (buf[i] == 'w' && buf[i + 1u] == '=')
+                s_pref_rw = (buf[i + 2u] != '0') ? 1u : 0u;
         }
     }
     if (hb_fs_exists(AUTOBOOT_PATH)) {
@@ -3069,6 +3073,8 @@ static void save_settings(void)
     append_u32(buf, &k, sizeof(buf), s_pref_verbose);
     append_str(buf, &k, sizeof(buf), "\nb=");
     append_u32(buf, &k, sizeof(buf), s_pref_bypass_disable);
+    append_str(buf, &k, sizeof(buf), "\nw=");
+    append_u32(buf, &k, sizeof(buf), s_pref_rw);
     append_str(buf, &k, sizeof(buf), "\n");
     (void)hb_fs_write(SETTINGS_PATH, buf, (uint32_t)k);
 }
@@ -3372,7 +3378,7 @@ static void on_settings_clear_autoboot(lv_event_t *e)
 static void on_settings_toggle(lv_event_t *e)
 {
     (void)e;
-    s_pref_rw             = 1u;
+    s_pref_rw             = (s_set_sw_save && !lv_obj_has_state(s_set_sw_save, LV_STATE_CHECKED)) ? 0u : 1u;
     s_pref_native         = 1u;
     s_pref_verbose        = (s_set_sw_verbose && lv_obj_has_state(s_set_sw_verbose, LV_STATE_CHECKED)) ? 1u : 0u;
     s_pref_bypass_disable = (s_set_sw_bypass  && lv_obj_has_state(s_set_sw_bypass,  LV_STATE_CHECKED)) ? 1u : 0u;
@@ -3595,6 +3601,10 @@ static void refresh_settings_view(void)
         if (s_pref_bypass_disable) lv_obj_add_state(s_set_sw_bypass, LV_STATE_CHECKED);
         else lv_obj_clear_state(s_set_sw_bypass, LV_STATE_CHECKED);
     }
+    if (s_set_sw_save) {
+        if (s_pref_rw) lv_obj_add_state(s_set_sw_save, LV_STATE_CHECKED);
+        else lv_obj_clear_state(s_set_sw_save, LV_STATE_CHECKED);
+    }
 }
 
 static lv_obj_t *make_view_container(lv_obj_t *scr)
@@ -3791,6 +3801,16 @@ HB_APP_ENTRY(payload_entry)
     lv_obj_set_style_text_font(sh, &lv_font_montserrat_14, 0);
     lv_obj_set_style_text_align(sh, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_align(sh, LV_ALIGN_TOP_MID, 0, 250);
+
+    /* Off = read-only boot (n31_nand_rw=0, no N31W pool): iOS never erases or
+     * programs NAND; its changes live in a RAM overlay and vanish at shutdown. */
+    s_set_sw_save = make_switch_row(s_view_settings, 300, "Save Changes to iPod", on_settings_toggle, NULL);
+    lv_obj_t *wh = lv_label_create(s_view_settings);
+    lv_label_set_text(wh, "Off: nothing is written to flash.\niOS changes are lost at shutdown.");
+    lv_obj_set_style_text_color(wh, lv_color_hex(0x8b949e), 0);
+    lv_obj_set_style_text_font(wh, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_align(wh, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(wh, LV_ALIGN_TOP_MID, 0, 356);
 
     /* ---- View 4: nanort ---- */
     s_view_nanort = make_view_container(scr);
