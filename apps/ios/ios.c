@@ -681,6 +681,7 @@ static uint32_t s_diag_dma_st;
 #define NBLOG_CAP 3840u
 static char     s_nblog_buf[NBLOG_CAP];
 static uint32_t s_nblog_len;
+static volatile uint32_t s_nblog_off; /* nanort: the bundle sits on the log page */
 
 static void nblog_init(void)
 {
@@ -719,6 +720,8 @@ static void nblog_kv(const char *k, uint32_t v)
 static void nblog_commit_dram(void)
 {
     uint32_t pa = NBLOG_PA;
+    if (s_nblog_off)
+        return;
     uint32_t self_lo = (uint32_t)(uintptr_t)&nblog_init & ~0xfffffu;
     uint32_t self_hi = self_lo + 0x180000u;
     if (pa + 4096u > self_lo && pa < self_hi)
@@ -2455,8 +2458,8 @@ static void takeover_stage2(const struct takeover_args *ta);
  *    of the two fixed staging addresses it is put at a 1 MiB step of DRAM
  *    (the one leaving the biggest free block) clear of this app (with 2 MiB
  *    margins), of everything the bundle's own stub will write (its region
- *    table), of the stub's 16 KiB page-table area and of the boot log page;
- *    all of 0x0bd00000 and up (the
+ *    table) and of the stub's 16 KiB page-table area (if it covers the boot
+ *    log page, the log stops there); all of 0x0bd00000 and up (the
  *    runtime's own area, frame buffer, this stack, buffers) is never used;
  *  - the good-bank bitmap is copied out of RetailOS memory first, since the
  *    bundle may be streamed over it;
@@ -2583,7 +2586,6 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
     uint32_t stage_pa = 0u, best_room = 0u;
     for (uint32_t cand = NANORT_LO_PA; cand + ksize <= NANORT_HI_PA && cand >= NANORT_LO_PA; cand += 0x00100000u) {
         if (ranges_overlap(cand, ksize, app_lo, app_hi - app_lo)) continue;
-        if (ranges_overlap(cand, ksize, NBLOG_PA, 0x1000u)) continue;
         if (ranges_overlap(cand, ksize, xh->top_pa, 0x4000u)) continue;
         int clash = 0;
         for (uint32_t i = 0; i < nreg && !clash; i++)
@@ -2606,6 +2608,9 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
     nblog_commit_dram();
     if (stage_pa == 0u)
         takeover_fail_diag(0xff6600u, 2u, ksize, app_lo, app_hi); /* Orange: does not fit */
+    /* A big bundle may cover the boot log page; stop writing the log then. */
+    if (ranges_overlap(stage_pa, ksize, NBLOG_PA, 0x1000u))
+        s_nblog_off = 1u;
 
     /* 5. Stream the bundle from NAND (read-only) */
     uint32_t written = 0u, next_mark = 0u;
@@ -2665,8 +2670,7 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
     nblog_kv("stage", stage_pa);
     nblog_kv("ksize", ksize);
     nblog_puts("\n");
-    /* the log page is outside the bundle (checked above), so this is safe */
-    nblog_commit_dram();
+    nblog_commit_dram(); /* skipped if the bundle covers the log page */
     stage_mark(ta->logo_mode, 7u, 0xf8fafcu, 0u, ta->devcolor, ta->light_bezel);
 
     ndelay_us(5000u);
