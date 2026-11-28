@@ -20,6 +20,8 @@
  *      that bundle instead of iOS (only when tapped; never Auto-Boot). See
  *      nanort_stage(): no rootfs manifest, no NAND writes, the bundle is placed
  *      in a free part of DRAM, and the way back is the iPod's normal restart.
+ *   6. Optional Linux mode: /iOS/linux.bin (n31/linux in iOSOniPodNano) gets a
+ *      "Linux" row and is started by the same nanort_stage() path and checks.
  */
 
 #include "hb_sdk.h"
@@ -100,6 +102,8 @@
 #define IOS_DIR             "/iOS"
 #define NANORT_NAME         "nanort.bin"
 #define NANORT_PATH         "/iOS/nanort.bin"
+#define LINUX_NAME          "linux.bin"      /* Linux bundle (n31/linux in iOSOniPodNano), */
+#define LINUX_PATH          "/iOS/linux.bin" /* started the same way as nanort.bin        */
 #define NANORT_LO_PA        0x08000000u /* nanort bundles may use DRAM up to the */
 #define NANORT_HI_PA        0x0bd00000u /* runtime's reserved area at 0x0bd00000 */
 #define NANORT_NRFS_PA      0x0bd00000u
@@ -3033,6 +3037,7 @@ static uint32_t    s_kern_size;
 static uint32_t    s_free_sbs;
 static char        s_autoboot_img[48]; /* filename from /iOS/.autoboot, or "" */
 static uint32_t    s_nanort_size;      /* size of /iOS/nanort.bin, 0 if absent */
+static uint32_t    s_linux_size;       /* size of /iOS/linux.bin, 0 if absent */
 
 /* Persistent settings (/iOS/settings.cfg) */
 static uint8_t     s_pref_rw             = 1u;
@@ -3049,8 +3054,10 @@ static lv_obj_t *s_view_list;
 static lv_obj_t *s_view_detail;
 static lv_obj_t *s_view_settings;
 static lv_obj_t *s_view_nanort;
+static lv_obj_t *s_view_linux;
+static lv_obj_t *s_lnx_meta;
 static lv_obj_t *s_nrt_meta;
-static int       s_boot_nanort;
+static int       s_boot_nanort;     /* 1: start nanort.bin, 2: start linux.bin */
 
 static lv_obj_t *s_det_title;
 static lv_obj_t *s_det_logo;
@@ -3273,6 +3280,7 @@ static void scan_installed_os(void)
     }
     s_free_sbs = count_live_free_sbs();
     s_nanort_size = hb_fs_exists(NANORT_PATH) ? (uint32_t)hb_fs_size(NANORT_PATH) : 0u;
+    s_linux_size = hb_fs_exists(LINUX_PATH) ? (uint32_t)hb_fs_size(LINUX_PATH) : 0u;
 }
 
 static void format_size_str(uint32_t mb, char *out, int cap)
@@ -3316,9 +3324,11 @@ static void launch_selected_os(int idx, uint32_t logo_mode, int devcolor)
 }
 
 /* nanort: only ever started from its own row (never Auto-Boot). */
-static void launch_nanort(void)
+static void launch_nanort(int is_linux)
 {
-    if (s_nanort_size < 0x2000u)
+    const char *name = is_linux ? LINUX_NAME : NANORT_NAME;
+    const char *path = is_linux ? LINUX_PATH : NANORT_PATH;
+    if ((is_linux ? s_linux_size : s_nanort_size) < 0x2000u)
         return;
     char saved_kern[48];
     copy_cstr(saved_kern, sizeof(saved_kern), s_kernel_name);
@@ -3332,11 +3342,11 @@ static void launch_nanort(void)
     s_devcolor       = -1;
     s_img_in_ios_dir = 1u;
     s_img_name[0]    = '\0';
-    copy_cstr(s_kernel_name, sizeof(s_kernel_name), NANORT_NAME);
+    copy_cstr(s_kernel_name, sizeof(s_kernel_name), name);
     s_kern_in_ios_dir = 1u;
 
     /* Wake the NAND path through RetailOS right before the SVC, as for iOS */
-    (void)hb_fs_read(NANORT_PATH, s_wake_buf, sizeof(s_wake_buf));
+    (void)hb_fs_read(path, s_wake_buf, sizeof(s_wake_buf));
     execute_boot_svc();
 
     /* only reached if the handoff did not happen */
@@ -3352,6 +3362,7 @@ static void show_view(lv_obj_t *v)
     if (s_view_detail)   lv_obj_add_flag(s_view_detail, LV_OBJ_FLAG_HIDDEN);
     if (s_view_settings) lv_obj_add_flag(s_view_settings, LV_OBJ_FLAG_HIDDEN);
     if (s_view_nanort)   lv_obj_add_flag(s_view_nanort, LV_OBJ_FLAG_HIDDEN);
+    if (s_view_linux)    lv_obj_add_flag(s_view_linux, LV_OBJ_FLAG_HIDDEN);
     if (v) lv_obj_clear_flag(v, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -3392,6 +3403,27 @@ static void on_nanort_start_click(lv_event_t *e)
     (void)e;
     if (s_boot_stage != 0 || s_nanort_size < 0x2000u) return;
     s_boot_nanort = 1;
+    s_boot_stage = 1;
+}
+
+/* Linux: same handoff and checks as nanort, its own row, never Auto-Boot. */
+static void on_linux_row_click(lv_event_t *e)
+{
+    (void)e;
+    if (s_boot_stage != 0 || s_linux_size == 0u) return;
+    if (s_lnx_meta) {
+        char meta[48];
+        format_size_str((s_linux_size + 1048575u) / 1048576u, meta, sizeof(meta));
+        lv_label_set_text(s_lnx_meta, meta);
+    }
+    show_view(s_view_linux);
+}
+
+static void on_linux_start_click(lv_event_t *e)
+{
+    (void)e;
+    if (s_boot_stage != 0 || s_linux_size < 0x2000u) return;
+    s_boot_nanort = 2;
     s_boot_stage = 1;
 }
 
@@ -3575,6 +3607,8 @@ static void refresh_list_view(void)
         lv_obj_align(msg, LV_ALIGN_CENTER, 0, 24);
         if (s_nanort_size)
             make_table_row(s_list_scroll, NULL, "nanort", NULL, true, on_nanort_row_click, NULL);
+        if (s_linux_size)
+            make_table_row(s_list_scroll, NULL, "Linux", NULL, true, on_linux_row_click, NULL);
         return;
     }
 
@@ -3595,6 +3629,8 @@ static void refresh_list_view(void)
 
     if (s_nanort_size)
         make_table_row(s_list_scroll, NULL, "nanort", NULL, true, on_nanort_row_click, NULL);
+    if (s_linux_size)
+        make_table_row(s_list_scroll, NULL, "Linux", NULL, true, on_linux_row_click, NULL);
     make_table_row(s_list_scroll, NULL, "Boot Settings", NULL, true, on_open_settings, NULL);
 }
 
@@ -3718,6 +3754,37 @@ static lv_obj_t *make_switch_row(lv_obj_t *parent, int y, const char *label,
     return sw;
 }
 
+/* The page behind the nanort and Linux rows: text, size, Start button. */
+static lv_obj_t *make_runtime_view(lv_obj_t *scr, const char *title, const char *text,
+                                   const char *button, lv_event_cb_t cb, lv_obj_t **meta)
+{
+    lv_obj_t *v = make_view_container(scr);
+    make_header(v, title, true, on_back_to_list, NULL);
+    lv_obj_t *nt = lv_label_create(v);
+    lv_label_set_text(nt, text);
+    lv_obj_set_style_text_color(nt, lv_color_hex(0xc9d1d9), 0);
+    lv_obj_set_style_text_font(nt, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_align(nt, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(nt, LV_ALIGN_TOP_MID, 0, 62);
+    *meta = lv_label_create(v);
+    lv_label_set_text(*meta, "");
+    lv_obj_set_style_text_color(*meta, lv_color_hex(0x8b949e), 0);
+    lv_obj_set_style_text_font(*meta, &lv_font_montserrat_14, 0);
+    lv_obj_align(*meta, LV_ALIGN_BOTTOM_MID, 0, -86);
+    lv_obj_t *nb = lv_button_create(v);
+    lv_obj_set_size(nb, 212, 54);
+    lv_obj_align(nb, LV_ALIGN_BOTTOM_MID, 0, -18);
+    lv_obj_set_style_bg_color(nb, lv_color_hex(0x238636), 0);
+    lv_obj_set_style_radius(nb, 14, 0);
+    lv_obj_add_event_cb(nb, cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *nbl = lv_label_create(nb);
+    lv_label_set_text(nbl, button);
+    lv_obj_set_style_text_color(nbl, lv_color_hex(0xffffff), 0);
+    lv_obj_set_style_text_font(nbl, &lv_font_montserrat_20, 0);
+    lv_obj_center(nbl);
+    return v;
+}
+
 static void on_frame(void)
 {
     if (s_boot_stage == 1) {
@@ -3725,7 +3792,7 @@ static void on_frame(void)
     } else if (s_boot_stage == 2) {
         s_boot_stage = 3;
         if (s_boot_nanort)
-            launch_nanort();
+            launch_nanort(s_boot_nanort == 2);
         else
             launch_selected_os(s_sel_idx, s_boot_logo_override, hb_devcolor_get());
     }
@@ -3882,32 +3949,18 @@ HB_APP_ENTRY(payload_entry)
     lv_obj_align(wh, LV_ALIGN_TOP_MID, 0, 356);
 
     /* ---- View 4: nanort ---- */
-    s_view_nanort = make_view_container(scr);
-    make_header(s_view_nanort, "nanort", true, on_back_to_list, NULL);
-    lv_obj_t *nt = lv_label_create(s_view_nanort);
-    lv_label_set_text(nt, "Runs one app with the\nwhole iPod memory,\ninstead of iOS.\n\n"
+    s_view_nanort = make_runtime_view(scr, "nanort",
+                          "Runs one app with the\nwhole iPod memory,\ninstead of iOS.\n\n"
                           "Nothing is written to\nthe iPod's storage.\n\n"
-                          "To come back: hold Home\nfor 2 seconds, or hold\nHome and Power.");
-    lv_obj_set_style_text_color(nt, lv_color_hex(0xc9d1d9), 0);
-    lv_obj_set_style_text_font(nt, &lv_font_montserrat_14, 0);
-    lv_obj_set_style_text_align(nt, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(nt, LV_ALIGN_TOP_MID, 0, 62);
-    s_nrt_meta = lv_label_create(s_view_nanort);
-    lv_label_set_text(s_nrt_meta, "");
-    lv_obj_set_style_text_color(s_nrt_meta, lv_color_hex(0x8b949e), 0);
-    lv_obj_set_style_text_font(s_nrt_meta, &lv_font_montserrat_14, 0);
-    lv_obj_align(s_nrt_meta, LV_ALIGN_BOTTOM_MID, 0, -86);
-    lv_obj_t *nb = lv_button_create(s_view_nanort);
-    lv_obj_set_size(nb, 212, 54);
-    lv_obj_align(nb, LV_ALIGN_BOTTOM_MID, 0, -18);
-    lv_obj_set_style_bg_color(nb, lv_color_hex(0x238636), 0);
-    lv_obj_set_style_radius(nb, 14, 0);
-    lv_obj_add_event_cb(nb, on_nanort_start_click, LV_EVENT_CLICKED, NULL);
-    lv_obj_t *nbl = lv_label_create(nb);
-    lv_label_set_text(nbl, "Start nanort");
-    lv_obj_set_style_text_color(nbl, lv_color_hex(0xffffff), 0);
-    lv_obj_set_style_text_font(nbl, &lv_font_montserrat_20, 0);
-    lv_obj_center(nbl);
+                          "To come back: hold Home\nfor 2 seconds, or hold\nHome and Power.",
+                          "Start nanort", on_nanort_start_click, &s_nrt_meta);
+
+    /* ---- View 5: Linux ---- */
+    s_view_linux = make_runtime_view(scr, "Linux",
+                          "Starts Linux instead of\niOS (a test: a shell on\nthe screen and touch).\n\n"
+                          "Nothing is written to\nthe iPod's storage.\n\n"
+                          "To come back: hold Home\nfor 2 seconds, or hold\nHome and Power.",
+                          "Start Linux", on_linux_start_click, &s_lnx_meta);
 
     refresh_list_view();
     show_view(s_view_list);
