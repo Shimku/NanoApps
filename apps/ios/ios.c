@@ -22,6 +22,9 @@
  *      in a free part of DRAM, and the way back is the iPod's normal restart.
  *   6. Optional Linux mode: /iOS/linux.bin (n31/linux in iOSOniPodNano) gets a
  *      "Linux" row and is started by the same nanort_stage() path and checks.
+ *   7. Optional Rockbox: /iOS/rockbox.bin (Rockbox on the same Linux, from
+ *      n31/linux/rockbox in iOSOniPodNano) gets a "Rockbox" row, started the
+ *      same way as linux.bin (same checks, same read-only volume map).
  */
 
 #include "hb_sdk.h"
@@ -104,6 +107,8 @@
 #define NANORT_PATH         "/iOS/nanort.bin"
 #define LINUX_NAME          "linux.bin"      /* Linux bundle (n31/linux in iOSOniPodNano), */
 #define LINUX_PATH          "/iOS/linux.bin" /* started the same way as nanort.bin        */
+#define ROCKBOX_NAME        "rockbox.bin"      /* Rockbox on Linux (n31/linux/rockbox),   */
+#define ROCKBOX_PATH        "/iOS/rockbox.bin" /* a Linux bundle, started like linux.bin  */
 #define NANORT_LO_PA        0x08000000u /* nanort bundles may use DRAM up to the */
 #define NANORT_HI_PA        0x0bd00000u /* runtime's reserved area at 0x0bd00000 */
 #define NANORT_NRFS_PA      0x0bd00000u
@@ -2587,11 +2592,16 @@ extern void lv_app_main(void);
  * or a negative step number. */
 #define LINUX_MAP_MAX_RUNS  32000u   /* the Linux driver's limit */
 
-static int is_linux_name(const char *n)
+static int name_is(const char *n, const char *l)
 {
-    const char *l = LINUX_NAME;
     while (*n && *n == *l) { n++; l++; }
     return *n == '\0' && *l == '\0';
+}
+
+/* linux.bin and rockbox.bin are both Linux bundles: both get the map */
+static int is_linux_name(const char *n)
+{
+    return name_is(n, LINUX_NAME) || name_is(n, ROCKBOX_NAME);
 }
 
 static int linux_volume_map(const struct l2v_ctx *c, uint32_t ftl_part_base)
@@ -3132,6 +3142,7 @@ static uint32_t    s_free_sbs;
 static char        s_autoboot_img[48]; /* filename from /iOS/.autoboot, or "" */
 static uint32_t    s_nanort_size;      /* size of /iOS/nanort.bin, 0 if absent */
 static uint32_t    s_linux_size;       /* size of /iOS/linux.bin, 0 if absent */
+static uint32_t    s_rockbox_size;     /* size of /iOS/rockbox.bin, 0 if absent */
 
 /* Persistent settings (/iOS/settings.cfg) */
 static uint8_t     s_pref_rw             = 1u;
@@ -3149,9 +3160,11 @@ static lv_obj_t *s_view_detail;
 static lv_obj_t *s_view_settings;
 static lv_obj_t *s_view_nanort;
 static lv_obj_t *s_view_linux;
+static lv_obj_t *s_view_rockbox;
 static lv_obj_t *s_lnx_meta;
+static lv_obj_t *s_rbx_meta;
 static lv_obj_t *s_nrt_meta;
-static int       s_boot_nanort;     /* 1: start nanort.bin, 2: start linux.bin */
+static int       s_boot_nanort;     /* 1: nanort.bin, 2: linux.bin, 3: rockbox.bin */
 
 static lv_obj_t *s_det_title;
 static lv_obj_t *s_det_logo;
@@ -3375,6 +3388,7 @@ static void scan_installed_os(void)
     s_free_sbs = count_live_free_sbs();
     s_nanort_size = hb_fs_exists(NANORT_PATH) ? (uint32_t)hb_fs_size(NANORT_PATH) : 0u;
     s_linux_size = hb_fs_exists(LINUX_PATH) ? (uint32_t)hb_fs_size(LINUX_PATH) : 0u;
+    s_rockbox_size = hb_fs_exists(ROCKBOX_PATH) ? (uint32_t)hb_fs_size(ROCKBOX_PATH) : 0u;
 }
 
 static void format_size_str(uint32_t mb, char *out, int cap)
@@ -3417,12 +3431,14 @@ static void launch_selected_os(int idx, uint32_t logo_mode, int devcolor)
     execute_boot_svc();
 }
 
-/* nanort: only ever started from its own row (never Auto-Boot). */
-static void launch_nanort(int is_linux)
+/* nanort, Linux, Rockbox: only ever started from their own rows (never
+ * Auto-Boot). kind: 1 nanort.bin, 2 linux.bin, 3 rockbox.bin */
+static void launch_nanort(int kind)
 {
-    const char *name = is_linux ? LINUX_NAME : NANORT_NAME;
-    const char *path = is_linux ? LINUX_PATH : NANORT_PATH;
-    if ((is_linux ? s_linux_size : s_nanort_size) < 0x2000u)
+    const char *name = kind == 3 ? ROCKBOX_NAME : kind == 2 ? LINUX_NAME : NANORT_NAME;
+    const char *path = kind == 3 ? ROCKBOX_PATH : kind == 2 ? LINUX_PATH : NANORT_PATH;
+    uint32_t size = kind == 3 ? s_rockbox_size : kind == 2 ? s_linux_size : s_nanort_size;
+    if (size < 0x2000u)
         return;
     char saved_kern[48];
     copy_cstr(saved_kern, sizeof(saved_kern), s_kernel_name);
@@ -3457,6 +3473,7 @@ static void show_view(lv_obj_t *v)
     if (s_view_settings) lv_obj_add_flag(s_view_settings, LV_OBJ_FLAG_HIDDEN);
     if (s_view_nanort)   lv_obj_add_flag(s_view_nanort, LV_OBJ_FLAG_HIDDEN);
     if (s_view_linux)    lv_obj_add_flag(s_view_linux, LV_OBJ_FLAG_HIDDEN);
+    if (s_view_rockbox)  lv_obj_add_flag(s_view_rockbox, LV_OBJ_FLAG_HIDDEN);
     if (v) lv_obj_clear_flag(v, LV_OBJ_FLAG_HIDDEN);
 }
 
@@ -3518,6 +3535,27 @@ static void on_linux_start_click(lv_event_t *e)
     (void)e;
     if (s_boot_stage != 0 || s_linux_size < 0x2000u) return;
     s_boot_nanort = 2;
+    s_boot_stage = 1;
+}
+
+/* Rockbox: a Linux bundle too; same handoff, checks and map as Linux. */
+static void on_rockbox_row_click(lv_event_t *e)
+{
+    (void)e;
+    if (s_boot_stage != 0 || s_rockbox_size == 0u) return;
+    if (s_rbx_meta) {
+        char meta[48];
+        format_size_str((s_rockbox_size + 1048575u) / 1048576u, meta, sizeof(meta));
+        lv_label_set_text(s_rbx_meta, meta);
+    }
+    show_view(s_view_rockbox);
+}
+
+static void on_rockbox_start_click(lv_event_t *e)
+{
+    (void)e;
+    if (s_boot_stage != 0 || s_rockbox_size < 0x2000u) return;
+    s_boot_nanort = 3;
     s_boot_stage = 1;
 }
 
@@ -3703,6 +3741,8 @@ static void refresh_list_view(void)
             make_table_row(s_list_scroll, NULL, "nanort", NULL, true, on_nanort_row_click, NULL);
         if (s_linux_size)
             make_table_row(s_list_scroll, NULL, "Linux", NULL, true, on_linux_row_click, NULL);
+        if (s_rockbox_size)
+            make_table_row(s_list_scroll, NULL, "Rockbox", NULL, true, on_rockbox_row_click, NULL);
         return;
     }
 
@@ -3725,6 +3765,8 @@ static void refresh_list_view(void)
         make_table_row(s_list_scroll, NULL, "nanort", NULL, true, on_nanort_row_click, NULL);
     if (s_linux_size)
         make_table_row(s_list_scroll, NULL, "Linux", NULL, true, on_linux_row_click, NULL);
+    if (s_rockbox_size)
+        make_table_row(s_list_scroll, NULL, "Rockbox", NULL, true, on_rockbox_row_click, NULL);
     make_table_row(s_list_scroll, NULL, "Boot Settings", NULL, true, on_open_settings, NULL);
 }
 
@@ -3848,7 +3890,7 @@ static lv_obj_t *make_switch_row(lv_obj_t *parent, int y, const char *label,
     return sw;
 }
 
-/* The page behind the nanort and Linux rows: text, size, Start button. */
+/* The page behind the nanort, Linux and Rockbox rows: text, size, Start button. */
 static lv_obj_t *make_runtime_view(lv_obj_t *scr, const char *title, const char *text,
                                    const char *button, lv_event_cb_t cb, lv_obj_t **meta)
 {
@@ -3886,7 +3928,7 @@ static void on_frame(void)
     } else if (s_boot_stage == 2) {
         s_boot_stage = 3;
         if (s_boot_nanort)
-            launch_nanort(s_boot_nanort == 2);
+            launch_nanort(s_boot_nanort);
         else
             launch_selected_os(s_sel_idx, s_boot_logo_override, hb_devcolor_get());
     }
@@ -4055,6 +4097,13 @@ HB_APP_ENTRY(payload_entry)
                           "It can read the iPod's\nfiles but never write.\n\n"
                           "To come back: hold Home\nfor 2 seconds, or hold\nHome and Power.",
                           "Start Linux", on_linux_start_click, &s_lnx_meta);
+
+    /* ---- View 6: Rockbox ---- */
+    s_view_rockbox = make_runtime_view(scr, "Rockbox",
+                          "Starts Rockbox (music\nplayer) instead of iOS.\n\n"
+                          "It plays the iPod's files\nbut never writes; its\nsettings stay in memory.\n\n"
+                          "To come back: hold Power,\nor hold Home for 2 s.",
+                          "Start Rockbox", on_rockbox_start_click, &s_rbx_meta);
 
     refresh_list_view();
     show_view(s_view_list);
