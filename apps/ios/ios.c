@@ -34,6 +34,7 @@
 #include "lvgl/lvgl.h"
 #include "n31_apple_logo.h"
 #include "ios_logos.h"
+#include "n7boot.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -107,10 +108,19 @@
 #define NANORT_PATH         "/iOS/nanort.bin"
 #define LINUX_NAME          "linux.bin"      /* Linux bundle (n31/linux in iOSOniPodNano), */
 #define LINUX_PATH          "/iOS/linux.bin" /* started the same way as nanort.bin        */
+/* The Linux tile starts Linux now (and the Android and Sailfish tiles their
+ * OS), so the iOS app no longer lists Linux. 1 brings the old row back. */
+#ifndef IOS_LINUX_ROW
+#define IOS_LINUX_ROW       0
+#endif
 #ifndef BOOT_TARGET
 #define BOOT_TARGET         ""               /* "linux" / "android" / "sailfish" for Home tiles */
 #endif
-#define BOOT_ONCE_PATH      "/iOS/.boot-once"
+/* The Home tiles tell Linux what to start in memory, never in a file on the
+ * iPod: see n7boot.h (written in nanort_stage(), step 6b). */
+#define ANDROID_DIR         "/Android"
+#define SAILFISH_IMG        "/Sailfish/sailfish.sqfs"
+#define MAX_ANDROID_IMGS    8
 #define ROCKBOX_NAME        "rockbox.bin"      /* Rockbox on Linux (n31/linux/rockbox),   */
 #define ROCKBOX_PATH        "/iOS/rockbox.bin" /* a Linux bundle, started like linux.bin  */
 #define NANORT_LO_PA        0x08000000u /* nanort bundles may use DRAM up to the */
@@ -254,6 +264,7 @@ static volatile uint32_t s_kern_in_ios_dir;
 static volatile uint32_t s_boot_mode;   /* BOOT_MODE_IOS / BOOT_MODE_NANORT */
 static char s_img_name[48];
 static char s_kernel_name[48];
+static char s_boot_target[N7BOOT_MAX];   /* Home tiles: what Linux starts (n7boot.h) */
 static uint32_t s_svc_stub[16] __attribute__((aligned(32)));
 static uint8_t s_wake_buf[4096] __attribute__((aligned(32)));
 
@@ -2552,6 +2563,7 @@ struct takeover_args {
     uint32_t kern_in_ios_dir;
     char     img_name[48];
     char     kern_name[48];
+    char     boot_target[N7BOOT_MAX];  /* Home tiles: "" or "<os> [image]" */
 };
 
 __attribute__((noinline, noreturn))
@@ -3085,6 +3097,16 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
         e[14] = head_len;       /* off: bytes in the head */
         e[15] = rest_pa;        /* size: where the rest is */
     }
+    /* 6b. Home tiles: what Linux starts, in the boot slot after the table
+     * (n7boot.h). The bundle is checked already and the table is outside
+     * its CRC, so nothing checked changes. */
+    if (ta->boot_target[0] && is_linux_name(ta->kern_name)) {
+        int r = n7boot_write(dir, ta->boot_target);
+        nblog_puts(r > 0 ? "N6B TARGET " : r == 0 ? "N6B NOSLOT " : "N6B TOOLONG ");
+        nblog_puts(ta->boot_target);
+        nblog_puts("\n");
+        nblog_commit_dram();
+    }
     __asm__ volatile("dsb sy" ::: "memory");
 
     n31_uboot_preinit();
@@ -3344,6 +3366,9 @@ static void takeover_on_priv_stack(void)
         ta.img_name[i]  = s_img_name[i];
         ta.kern_name[i] = s_kernel_name[i];
     }
+    for (unsigned i = 0; i < sizeof(ta.boot_target); i++)
+        ta.boot_target[i] = s_boot_target[i];
+    ta.boot_target[sizeof(ta.boot_target) - 1u] = '\0';
 
     cl_cpacr_clear_d32();
     cl_dcache_flush_all();
@@ -3535,22 +3560,6 @@ static void set_autoboot_target(const char *img_filename)
     append_str(buf, &k, sizeof(buf), img_filename);
     append_str(buf, &k, sizeof(buf), "\n");
     (void)hb_fs_write(AUTOBOOT_PATH, buf, (uint32_t)k);
-}
-
-/* Home-tile apps write this before starting linux.bin. Linux PID 1 reads it
- * (android/tile/init) and, for "android" or "sailfish", boots that OS
- * instead of the Linux home screen. The iOS app does not write it. */
-static void write_boot_once(const char *target)
-{
-    if (!target || !target[0])
-        return;
-    if (!hb_fs_exists(IOS_DIR))
-        (void)hb_fs_mkdir(IOS_DIR);
-    char buf[32];
-    int k = 0;
-    append_str(buf, &k, sizeof(buf), target);
-    append_str(buf, &k, sizeof(buf), "\n");
-    (void)hb_fs_write(BOOT_ONCE_PATH, buf, (uint32_t)k);
 }
 
 static void make_os_label(uint32_t ver, char *out, int cap)
@@ -4013,7 +4022,7 @@ static void refresh_list_view(void)
         lv_obj_align(msg, LV_ALIGN_CENTER, 0, 24);
         if (s_nanort_size)
             make_table_row(s_list_scroll, NULL, "nanort", NULL, true, on_nanort_row_click, NULL);
-        if (s_linux_size)
+        if (IOS_LINUX_ROW && s_linux_size)
             make_table_row(s_list_scroll, NULL, "Linux", NULL, true, on_linux_row_click, NULL);
         if (s_rockbox_size)
             make_table_row(s_list_scroll, NULL, "Rockbox", NULL, true, on_rockbox_row_click, NULL);
@@ -4037,7 +4046,7 @@ static void refresh_list_view(void)
 
     if (s_nanort_size)
         make_table_row(s_list_scroll, NULL, "nanort", NULL, true, on_nanort_row_click, NULL);
-    if (s_linux_size)
+    if (IOS_LINUX_ROW && s_linux_size)
         make_table_row(s_list_scroll, NULL, "Linux", NULL, true, on_linux_row_click, NULL);
     if (s_rockbox_size)
         make_table_row(s_list_scroll, NULL, "Rockbox", NULL, true, on_rockbox_row_click, NULL);
@@ -4208,6 +4217,180 @@ static void on_frame(void)
     }
 }
 
+/* ---- Home tiles: Linux, Android and Sailfish (BOOT_TARGET set) ----
+ * Each is its own app on the Home Screen and starts /iOS/linux.bin straight
+ * into its OS: no iOS list, no Linux home. Linux and Sailfish start at once.
+ * Android lists the images in /Android (android-1.6.sqfs, android-2.2.sqfs,
+ * ...) and starts the one tapped, or the only one at once. What to start
+ * goes to Linux in memory (n7boot.h); nothing is written to the iPod. */
+static char      s_and_file[MAX_ANDROID_IMGS][40];
+static char      s_and_label[MAX_ANDROID_IMGS][28];
+static int       s_num_and;
+static lv_obj_t *s_tile_msg;
+
+static char lower_c(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 'a' - 'A') : c; }
+
+/* android.sqfs or android-<version>.sqfs, any case */
+static int is_android_img(const char *fn, int *len)
+{
+    static const char pre[] = "android", suf[] = ".sqfs";
+    int n = 0;
+    while (fn[n]) n++;
+    *len = n;
+    if (n < 12 || fn[0] == '.') return 0;
+    for (int i = 0; i < 7; i++)
+        if (lower_c(fn[i]) != pre[i]) return 0;
+    for (int i = 0; i < 5; i++)
+        if (lower_c(fn[n - 5 + i]) != suf[i]) return 0;
+    return fn[7] == '.' || (fn[7] == '-' && n > 13);
+}
+
+static int name_before(const char *a, const char *b)
+{
+    for (int i = 0;; i++) {
+        char ca = lower_c(a[i]), cb = lower_c(b[i]);
+        if (ca != cb) return ca < cb;
+        if (!ca) return 0;
+    }
+}
+
+static void scan_android_imgs(void)
+{
+    s_num_and = 0;
+    hb_dir_t d;
+    if (!hb_fs_dir_open(&d, ANDROID_DIR, false))
+        return;
+    char fn[64];
+    bool is_dir = false;
+    while (hb_fs_dir_next(&d, fn, sizeof(fn), &is_dir) && s_num_and < MAX_ANDROID_IMGS) {
+        int n;
+        if (is_dir || !is_android_img(fn, &n) || n >= (int)sizeof(s_and_file[0]))
+            continue;
+        int at = s_num_and++;               /* sorted by name: 1.6, 2.2, 2.3, 4.0 */
+        while (at > 0 && name_before(fn, s_and_file[at - 1])) {
+            copy_cstr(s_and_file[at], sizeof(s_and_file[0]), s_and_file[at - 1]);
+            at--;
+        }
+        copy_cstr(s_and_file[at], sizeof(s_and_file[0]), fn);
+    }
+    hb_fs_dir_close(&d);
+    for (int i = 0; i < s_num_and; i++) {
+        const char *fn = s_and_file[i];
+        int n = 0, k = 0;
+        while (fn[n]) n++;
+        append_str(s_and_label[i], &k, (int)sizeof(s_and_label[0]), "Android");
+        if (fn[7] == '-') {                 /* "android-2.3.sqfs" -> "Android 2.3" */
+            append_str(s_and_label[i], &k, (int)sizeof(s_and_label[0]), " ");
+            for (int j = 8; j < n - 5 && k < (int)sizeof(s_and_label[0]) - 1; j++)
+                s_and_label[i][k++] = fn[j];
+            s_and_label[i][k] = '\0';
+        }
+    }
+}
+
+static void tile_message(const char *text)
+{
+    if (s_tile_msg) lv_label_set_text(s_tile_msg, text);
+}
+
+/* os: "linux", "android" or "sailfish"; img: a file in /Android or NULL */
+static void tile_start(const char *os, const char *img, const char *label)
+{
+    if (s_boot_stage != 0) return;
+    int k = 0;
+    zero_mem(s_boot_target, sizeof(s_boot_target));
+    append_str(s_boot_target, &k, (int)sizeof(s_boot_target), os);
+    if (img) {
+        append_str(s_boot_target, &k, (int)sizeof(s_boot_target), " Android/");
+        append_str(s_boot_target, &k, (int)sizeof(s_boot_target), img);
+    }
+    char m[48];
+    int j = 0;
+    append_str(m, &j, (int)sizeof(m), "Starting ");
+    append_str(m, &j, (int)sizeof(m), label);
+    tile_message(m);
+    s_boot_nanort = 2;
+    s_boot_stage = 1;                       /* tile_on_frame: after this frame is drawn */
+}
+
+static void on_android_img_click(lv_event_t *e)
+{
+    int i = (int)(intptr_t)lv_event_get_user_data(e);
+    if (i >= 0 && i < s_num_and)
+        tile_start("android", s_and_file[i], s_and_label[i]);
+}
+
+static void tile_on_frame(void)
+{
+    if (s_boot_stage == 1) {
+        s_boot_stage = 2;
+    } else if (s_boot_stage == 2) {
+        s_boot_stage = 3;
+        launch_nanort(2);
+        /* only reached if the handoff did not happen */
+        s_boot_stage = 0;
+        tile_message("Could not start Linux.\nRestart the iPod and try again.");
+    }
+}
+
+static void tile_main(void)
+{
+    const char t = BOOT_TARGET[0];
+    s_accent_rgb = hb_devcolor_tint();
+    if (s_accent_rgb == 0u) s_accent_rgb = 0x38bdf8u;
+    s_boot_stage = 0;
+
+    lv_obj_t *scr = lv_screen_active();
+    lv_obj_set_style_bg_color(scr, lv_color_hex(0x0d1117), 0);
+    lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+    s_view_list = make_view_container(scr);
+    make_header(s_view_list, t == 'a' ? "Android" : t == 's' ? "Sailfish" : "Linux", false, NULL, NULL);
+    s_list_scroll = lv_obj_create(s_view_list);
+    lv_obj_set_size(s_list_scroll, 240, 432 - 44);
+    lv_obj_align(s_list_scroll, LV_ALIGN_BOTTOM_MID, 0, 0);
+    lv_obj_set_style_bg_opa(s_list_scroll, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_list_scroll, 0, 0);
+    lv_obj_set_style_pad_all(s_list_scroll, 0, 0);
+    lv_obj_set_style_pad_row(s_list_scroll, 0, 0);
+    lv_obj_set_flex_flow(s_list_scroll, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scroll_dir(s_list_scroll, LV_DIR_VER);
+
+    if (t == 'a' && s_linux_size >= 0x2000u) {
+        scan_android_imgs();
+        for (int i = 0; i < s_num_and; i++)
+            make_table_row(s_list_scroll, NULL, s_and_label[i], NULL, true,
+                           on_android_img_click, (void *)(intptr_t)i);
+    }
+    s_tile_msg = lv_label_create(s_list_scroll);
+    lv_obj_set_width(s_tile_msg, 240);
+    lv_obj_set_style_pad_all(s_tile_msg, 16, 0);
+    lv_label_set_long_mode(s_tile_msg, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_color(s_tile_msg, lv_color_hex(0x8b949e), 0);
+    lv_obj_set_style_text_font(s_tile_msg, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_align(s_tile_msg, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_text(s_tile_msg, "");
+    show_view(s_view_list);
+    hb_lv_set_frame_cb(tile_on_frame);
+
+    if (s_linux_size < 0x2000u) {
+        tile_message("linux.bin is missing.\nCopy it into the iOS folder\non the iPod.");
+    } else if (t == 'a') {
+        if (s_num_and == 0)
+            tile_message("No Android image.\nCopy android-1.6.sqfs into\nthe Android folder on the iPod.");
+        else if (s_num_and == 1)
+            tile_start("android", s_and_file[0], s_and_label[0]);
+        else
+            tile_message("Tap a version to start it.\nTo come back, hold Home 2 s.");
+    } else if (t == 's') {
+        if (hb_fs_exists(SAILFISH_IMG))
+            tile_start("sailfish", NULL, "Sailfish");
+        else
+            tile_message("No Sailfish image.\nCopy sailfish.sqfs into\nthe Sailfish folder on the iPod.");
+    } else {
+        tile_start("linux", NULL, "Linux");
+    }
+}
+
 HB_APP_ENTRY(payload_entry)
 {
     hb_trace_init();
@@ -4215,22 +4398,11 @@ HB_APP_ENTRY(payload_entry)
     scan_installed_os();
 
     /* Separate Home tiles (Linux.nanoapp, Android.nanoapp, Sailfish.nanoapp):
-     * built with -DBOOT_TARGET="linux" (or android / sailfish). Write
-     * /iOS/.boot-once and start linux.bin at once; no iOS version menu.
-     * The ordinary iOS app has an empty BOOT_TARGET and is unchanged. */
+     * built with -DBOOT_TARGET="linux" (or android / sailfish). Their own
+     * screen, never the iOS list. The iOS app has an empty BOOT_TARGET. */
     if (BOOT_TARGET[0]) {
-        write_boot_once(BOOT_TARGET);
-        if (s_linux_size >= 0x2000u) {
-            hb_fill_screen(HB_BLACK);
-            if (BOOT_TARGET[0] == 'a')
-                hb_draw_str(56, 200, "Starting Android", 1, HB_WHITE, HB_BLACK);
-            else if (BOOT_TARGET[0] == 's')
-                hb_draw_str(52, 200, "Starting Sailfish", 1, HB_WHITE, HB_BLACK);
-            else
-                hb_draw_str(64, 200, "Starting Linux", 1, HB_WHITE, HB_BLACK);
-            launch_nanort(2);
-        }
-        /* linux.bin missing: fall through so the iOS list can show that. */
+        tile_main();
+        return;
     }
 
     /* 1. Cohesive Pre-Desktop Auto-Boot (triggered by silver_resident BEFORE RetailOS
