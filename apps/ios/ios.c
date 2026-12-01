@@ -1192,6 +1192,15 @@ static uint32_t s_diag_mode_sts = 0u;
 static uint32_t s_diag_last_vpn = 0u;
 static uint32_t s_diag_last_ce_row = 0u;
 
+/* Where the iPod's disk (what a computer sees over USB) starts, in the FTL's
+ * 4 KiB blocks. After Apple's restore it is 0x0c040 (FTL_DISK_LBA0). wInd3x
+ * `restore --full` sizes the firmware partition to the firmware file
+ * (IPodRepartition), so the disk then starts lower: 2005 blocks lower
+ * (0x0b86b) on a Mid-2015 nano restored that way. find_disk_lba0() looks. */
+static uint32_t s_disk_lba0 = FTL_DISK_LBA0;
+static uint32_t s_disk_scan_n;       /* blocks looked at below 0x0c040 */
+static uint32_t s_wake_len;          /* bytes of the file's start in s_wake_buf */
+
 static int fmc_read_page_pio(unsigned mode, unsigned ce, uint32_t row, unsigned sects,
                              unsigned row_addr_bytes, unsigned full_addr_bytes, uint8_t *out_st)
 {
@@ -1629,12 +1638,12 @@ static int hfs_find_file(const struct l2v_ctx *c,
     uint8_t *sec = (uint8_t *)(uintptr_t)TAKEOVER_SEC_BUF;
     uint32_t part_lba_off = 0x40u;
 
-    /* 1. Parse Apple Partition Map at FTL_DISK_LBA0 (0x0c040) */
-    if (ftl_read_4k(c, FTL_DISK_LBA0, sec) == 0 && rd_be16(sec) == 0x4552u) {
+    /* 1. Parse Apple Partition Map at s_disk_lba0 (0x0c040 after an Apple restore) */
+    if (ftl_read_4k(c, s_disk_lba0, sec) == 0 && rd_be16(sec) == 0x4552u) {
         uint16_t ddr_blk = rd_be16(sec + 2);
         if (ddr_blk == 4096u) {
             for (uint32_t idx = 1u; idx <= 16u; idx++) {
-                if (ftl_read_4k(c, FTL_DISK_LBA0 + idx, sec) != 0) break;
+                if (ftl_read_4k(c, s_disk_lba0 + idx, sec) != 0) break;
                 if (rd_be16(sec) != 0x504du) break;
                 const char *pt = (const char *)(sec + 48);
                 if (pt[0]=='A' && pt[1]=='p' && pt[2]=='p' && pt[3]=='l' &&
@@ -1646,7 +1655,7 @@ static int hfs_find_file(const struct l2v_ctx *c,
         } else if (ddr_blk == 512u) {
             for (uint32_t idx = 1u; idx <= 16u; idx++) {
                 if ((idx & 7u) == 0u || idx == 1u) {
-                    if (ftl_read_4k(c, FTL_DISK_LBA0 + (idx >> 3), sec) != 0) break;
+                    if (ftl_read_4k(c, s_disk_lba0 + (idx >> 3), sec) != 0) break;
                 }
                 const uint8_t *e = sec + (idx & 7u) * 512u;
                 if (rd_be16(e) != 0x504du) break;
@@ -1660,7 +1669,7 @@ static int hfs_find_file(const struct l2v_ctx *c,
         }
     }
 
-    uint32_t ftl_part_base = FTL_DISK_LBA0 + part_lba_off;
+    uint32_t ftl_part_base = s_disk_lba0 + part_lba_off;
     *out_ftl_part_base = ftl_part_base;
 
     /* 2. Read HFS+ Volume Header */
@@ -1918,7 +1927,7 @@ static int fat32_find_file(const struct l2v_ctx *c,
     uint8_t *fat_buf = (uint8_t *)(uintptr_t)TAKEOVER_NODE_BUF;
     uint32_t part_lba_off = 0u;
 
-    if (ftl_read_4k(c, FTL_DISK_LBA0, sec) != 0)
+    if (ftl_read_4k(c, s_disk_lba0, sec) != 0)
         return -1;
     /* Prefer a valid MBR FAT32 partition entry first: Windows-formatted iPods
      * often keep a template "MSDOS5.0"/"FAT32" header (with fsz=0, root_cl=0)
@@ -1949,7 +1958,7 @@ static int fat32_find_file(const struct l2v_ctx *c,
             return -2;
     }
 
-    uint32_t ftl_part_base = FTL_DISK_LBA0 + part_lba_off;
+    uint32_t ftl_part_base = s_disk_lba0 + part_lba_off;
     *out_ftl_part_base = ftl_part_base;
 
     if (ftl_read_4k(c, ftl_part_base, sec) != 0)
@@ -2021,6 +2030,92 @@ static int fat32_find_file(const struct l2v_ctx *c,
     *out_file_size = (uint64_t)file_sz;
     *out_nfexts    = nf;
     return 0;
+}
+
+/* ---- Where the disk starts (read-only) ---- */
+#define DISK_SCAN_LO        0x00001040u /* firmware partition of at least 16 MiB */
+
+static int fat32_bpb_ok(const uint8_t *s)
+{
+    uint16_t bps = rd_le16(s + 11);
+    uint8_t spc = s[13];
+    return s[510] == 0x55u && s[511] == 0xAAu &&
+           s[82] == 'F' && s[83] == 'A' && s[84] == 'T' && s[85] == '3' && s[86] == '2' &&
+           (bps == 512u || bps == 1024u || bps == 2048u || bps == 4096u) &&
+           spc != 0u && (spc & (spc - 1u)) == 0u &&
+           rd_le16(s + 14) != 0u && s[16] >= 1u && s[16] <= 2u &&
+           rd_le32(s + 36) != 0u && rd_le32(s + 44) >= 2u;
+}
+
+/* Does the disk start at FTL block cand? A DOS partition table whose FAT
+ * partition starts with a FAT32 boot sector, or an Apple partition map whose
+ * Apple_HFS partition starts with an HFS+ volume header. bare_ok: also a FAT32
+ * boot sector with no partition table (only tried at 0x0c040, as before). */
+static int disk_start_ok(const struct l2v_ctx *c, uint32_t cand, int bare_ok)
+{
+    uint8_t *sec = (uint8_t *)(uintptr_t)TAKEOVER_SEC_BUF;
+    if (ftl_read_4k(c, cand, sec) != 0)
+        return 0;
+    if (rd_be16(sec) == 0x4552u && rd_be16(sec + 2) == 4096u) {
+        for (uint32_t idx = 1u; idx <= 16u; idx++) {
+            if (ftl_read_4k(c, cand + idx, sec) != 0 || rd_be16(sec) != 0x504du)
+                return 0;
+            const char *pt = (const char *)(sec + 48);
+            if (pt[0]=='A' && pt[1]=='p' && pt[2]=='p' && pt[3]=='l' &&
+                pt[4]=='e' && pt[5]=='_' && pt[6]=='H' && pt[7]=='F' && pt[8]=='S') {
+                uint32_t ps = rd_be32(sec + 8);
+                if (ps == 0u || ps > 0x10000u || ftl_read_4k(c, cand + ps, sec) != 0)
+                    return 0;
+                uint16_t sig = rd_be16(sec + 1024u);
+                return sig == 0x482bu || sig == 0x4858u;
+            }
+        }
+        return 0;
+    }
+    if (sec[510] != 0x55u || sec[511] != 0xAAu)
+        return 0;
+    for (int i = 0; i < 4; i++) {
+        const uint8_t *pe = sec + 446 + i * 16;
+        uint8_t ptype = pe[4];
+        uint32_t ps = rd_le32(pe + 8), pn = rd_le32(pe + 12);
+        if ((ptype == 0x0Bu || ptype == 0x0Cu || ptype == 0x0Eu) && ps > 0u && pn > 0u) {
+            if (ps > 0x10000u || ftl_read_4k(c, cand + ps, sec) != 0)
+                return 0;
+            return fat32_bpb_ok(sec);
+        }
+    }
+    return bare_ok ? fat32_bpb_ok(sec) : 0;
+}
+
+/* 0x0c040 first; if no disk starts there, look lower, one block at a time
+ * (never higher: above 0x0c040 is the disk itself, where a disk image file
+ * could look like a disk). Nothing found: 0x0c040, as before. */
+static void find_disk_lba0(const struct l2v_ctx *c)
+{
+    s_disk_lba0 = FTL_DISK_LBA0;
+    s_disk_scan_n = 0u;
+    if (disk_start_ok(c, FTL_DISK_LBA0, 1))
+        return;
+    for (uint32_t cand = FTL_DISK_LBA0 - 1u; cand >= DISK_SCAN_LO; cand--) {
+        s_disk_scan_n++;
+        if (disk_start_ok(c, cand, 0)) {
+            s_disk_lba0 = cand;
+            return;
+        }
+    }
+}
+
+/* The first bytes of the file as the iPod software read them (s_wake_buf,
+ * just before the handoff) must match what was found on the flash. */
+static uint32_t wake_mismatch(const uint8_t *got)
+{
+    uint32_t n = s_wake_len < 4096u ? s_wake_len : 4096u;
+    if (n < 512u)
+        return 0u;              /* nothing to compare */
+    for (uint32_t i = 0; i < n; i++)
+        if (got[i] != s_wake_buf[i])
+            return i + 1u;
+    return 0u;
 }
 
 /* Unified file resolver: supports BOTH HFS+ and FAT32, in /iOS/ or root / */
@@ -2537,6 +2632,13 @@ static void takeover_stage2(const struct takeover_args *ta)
     nblog_commit_dram();
     stage_mark(ta->logo_mode, 3u, 0x14b8a6u, os_ver, ta->devcolor, ta->light_bezel);
 
+    find_disk_lba0(&l2v);
+    nblog_puts("S3D ");
+    nblog_kv("disk", s_disk_lba0);
+    nblog_kv("scan", s_disk_scan_n);
+    nblog_puts("\n");
+    nblog_commit_dram();
+
     /* 1. Build live manifest for rootfs image at 0x0be80000 */
     s_diag_hfs_rc = 0u;
     s_diag_dma_step = 0u;
@@ -2576,7 +2678,8 @@ static void takeover_stage2(const struct takeover_args *ta)
     if (krc != 0)
         krc = fs_find_file(&l2v, ksub ? NULL : "iOS", ta->kern_name, &ftl_part_base, &ksize64, kfexts, 1360u, &nkf);
     if (krc != 0 || ksize64 < 0x10000u || ksize64 > 14u * 1024u * 1024u)
-        takeover_fail(0xff00ffu); /* Magenta: kernel file lookup fail */
+        takeover_fail_diag(0xff00ffu, s_diag_hfs_rc, s_disk_lba0, s_disk_scan_n,
+                           (uint32_t)ksize64); /* Magenta: kernel file lookup fail */
     if (translate_fexts_append(&l2v, ftl_part_base, 0u, kfexts, nkf, kexts, 2048u, &nke) != 0 || nke == 0u)
         takeover_fail(0xaa00ffu); /* Purple: kernel L2V translate fail */
     nblog_puts("S5 KEXTS ");
@@ -2614,6 +2717,11 @@ static void takeover_stage2(const struct takeover_args *ta)
     struct xbot_hdr *xh = (struct xbot_hdr *)(uintptr_t)(stage_pa + 0x400u);
     if (xh->magic != XBOT_MAGIC)
         takeover_fail(0x0088ffu); /* Blue: invalid XBOT magic */
+    {
+        uint32_t mm = wake_mismatch((const uint8_t *)(uintptr_t)stage_pa);
+        if (mm)
+            takeover_fail_diag(0x9ca3afu, 6u, s_disk_lba0, s_disk_scan_n, mm); /* Grey: not the file the iPod read */
+    }
     nblog_puts("S6 XBOT OK\n");
     nblog_commit_dram();
     stage_mark(ta->logo_mode, 6u, 0xfacc15u, os_ver, ta->devcolor, ta->light_bezel);
@@ -2973,7 +3081,7 @@ static void launch_selected_os(int idx, uint32_t logo_mode, int devcolor)
     char img_full[80];
     build_full_path(img_full, sizeof(img_full), e->in_ios_dir, e->filename);
     (void)hb_fs_read(img_full, s_wake_buf, sizeof(s_wake_buf));
-    (void)hb_fs_read(s_kern_path, s_wake_buf, sizeof(s_wake_buf));
+    s_wake_len = hb_fs_read(s_kern_path, s_wake_buf, sizeof(s_wake_buf));
 
     execute_boot_svc();
 }
