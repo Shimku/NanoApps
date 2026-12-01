@@ -2699,6 +2699,119 @@ static int is_linux_name(const char *n)
     return name_is(n, LINUX_NAME) || name_is(n, ROCKBOX_NAME);
 }
 
+/* Version 3 ("compact") of the Linux map, used only when the volume has more
+ * runs than the v1 map holds (a well-used disk: every file copied in pieces
+ * breaks the flash runs): the same 48-byte header and good-bank map as v1,
+ * then 16 bytes (ftl_base, 3 reserved), then 8 bytes a run {vpn_start,
+ * count4k}. Runs follow each other from block 0 of the volume, so the block
+ * number and the FTL block of a run are implied. About 65,000 runs fit. */
+#define N31N_VER_LINUX3     3u
+#define LINUX_MAP3_HDR      (sizeof(struct n31_nand_manifest_hdr) + 16u)
+#define LINUX_MAP3_MAX_RUNS ((MANIFEST_MAX_BYTES - LINUX_MAP3_HDR) / 8u)
+
+/* Why Linux got no map ("N31E" record, left at MANIFEST_PHYS instead of a
+ * map; the Linux driver prints it and the home screen shows it). */
+#define N31E_MAGIC          0x4531334eu
+struct n31e_record {
+    uint32_t magic, version, step, detail;
+    uint32_t die_blocks, num_ces, dies_per_ce, num_banks;
+    uint32_t bm_stride, sects_per_page, page_bits, block_bits;
+    uint32_t row_addr_bytes, full_addr_bytes, ftl_base, disk_lba0;
+};
+
+static void linux_map_fail(const struct l2v_ctx *c, uint32_t step, uint32_t detail,
+                           uint32_t ftl_base)
+{
+    struct n31e_record *e = (struct n31e_record *)(uintptr_t)MANIFEST_PHYS;
+    e->version = 1u;
+    e->step = step;
+    e->detail = detail;
+    e->die_blocks = c->die_blocks;
+    e->num_ces = c->num_ces;
+    e->dies_per_ce = c->dies_per_ce;
+    e->num_banks = c->num_banks;
+    e->bm_stride = c->bm_stride;
+    e->sects_per_page = c->sects_per_page;
+    e->page_bits = c->page_bits;
+    e->block_bits = c->block_bits;
+    e->row_addr_bytes = c->row_addr_bytes;
+    e->full_addr_bytes = c->full_addr_bytes;
+    e->ftl_base = ftl_base;
+    e->disk_lba0 = s_disk_lba0;
+    e->magic = N31E_MAGIC;
+}
+
+/* The v3 map: walks the whole volume through the iPod software's tables. */
+static int linux_volume_map3(const struct l2v_ctx *c, uint32_t ftl_part_base, uint32_t nblk,
+                             uint32_t *out_runs)
+{
+    struct n31_nand_manifest_hdr *hdr = (struct n31_nand_manifest_hdr *)(uintptr_t)MANIFEST_PHYS;
+    uint32_t *x = (uint32_t *)(uintptr_t)(MANIFEST_PHYS + sizeof(*hdr));
+    uint32_t *r = (uint32_t *)(uintptr_t)(MANIFEST_PHYS + LINUX_MAP3_HDR);
+    uint32_t n = 0u, blk = 0u, test_vpn = 0u, test_blk = 0u, have_test = 0u;
+
+    while (blk < nblk) {
+        uint32_t vpn = 0u, run = 0u;
+        if (l2v_lookup(c, ftl_part_base + blk, &vpn, &run) != 0 || run == 0u) {
+            *out_runs = n;
+            return -1;
+        }
+        uint32_t take = (nblk - blk < run) ? nblk - blk : run;
+        int unm = vpn >= c->unmap_lo;
+        if (unm)
+            vpn = c->unmap_lo;
+        if (!unm && !have_test) {
+            test_vpn = vpn;
+            test_blk = blk;
+            have_test = 1u;
+        }
+        if (n > 0u) {
+            uint32_t pv = r[2u * (n - 1u)], pc = r[2u * (n - 1u) + 1u];
+            if ((unm && pv >= c->unmap_lo) || (!unm && pv < c->unmap_lo && pv + pc == vpn)) {
+                r[2u * (n - 1u) + 1u] = pc + take;
+                blk += take;
+                continue;
+            }
+        }
+        if (n >= LINUX_MAP3_MAX_RUNS) {
+            *out_runs = n;
+            return -2;
+        }
+        r[2u * n] = vpn;
+        r[2u * n + 1u] = take;
+        n++;
+        blk += take;
+    }
+    *out_runs = n;
+    if (!have_test)
+        return -3;
+    x[0] = ftl_part_base;
+    x[1] = x[2] = x[3] = 0u;
+    uint32_t mc = 0xffffffffu;
+    mc = crc32_update(mc, hdr->good_bank_bm, sizeof(hdr->good_bank_bm));
+    mc = crc32_update(mc, (const uint8_t *)x, 16u);
+    mc = crc32_update(mc, (const uint8_t *)r, n * 8u);
+    hdr->version          = N31N_VER_LINUX3;
+    hdr->total_sectors512 = nblk * 8u;
+    hdr->num_extents      = n;
+    hdr->vblk_pages       = c->vblk_pages;
+    hdr->sects_per_page   = c->sects_per_page;
+    hdr->die_blocks       = c->die_blocks;
+    hdr->unmapped_vpn     = c->unmap_lo;
+    hdr->crc32            = ~mc;
+    hdr->test_vpn         = test_vpn;
+    hdr->test_ftl_lba     = ftl_part_base + test_blk;
+    hdr->flags            = 1u;
+    hdr->magic            = N31N_MAGIC;
+    return (int)n;
+}
+
+/* Returns the number of runs; on a problem a negative step, and an N31E
+ * record for Linux instead of the map:
+ *   1 first block of the volume unreadable   2 not FAT32 / HFS+ or bad size
+ *   3 tables could not be walked (detail: runs so far)
+ *   4 no mapped block at all                 5 too many runs even for v3
+ *   9 flash layout this Linux driver does not know (geometry in the record) */
 static int linux_volume_map(const struct l2v_ctx *c, uint32_t ftl_part_base)
 {
     struct n31_nand_manifest_hdr *hdr = (struct n31_nand_manifest_hdr *)(uintptr_t)MANIFEST_PHYS;
@@ -2708,8 +2821,10 @@ static int linux_volume_map(const struct l2v_ctx *c, uint32_t ftl_part_base)
     uint32_t nexts = 0u;
 
     hdr->magic = 0u;
-    if (ftl_read_4k(c, ftl_part_base, sec) != 0)
+    if (ftl_read_4k(c, ftl_part_base, sec) != 0) {
+        linux_map_fail(c, 1u, 0u, ftl_part_base);
         return -1;
+    }
     if (sec[510] == 0x55u && sec[511] == 0xAAu && sec[82] == 'F' && sec[83] == 'A' &&
         sec[84] == 'T' && sec[85] == '3' && sec[86] == '2') {
         uint32_t bps = rd_le16(sec + 11), tot = rd_le16(sec + 19);
@@ -2722,17 +2837,33 @@ static int linux_volume_map(const struct l2v_ctx *c, uint32_t ftl_part_base)
         if (bsz >= 512u && (bsz & (bsz - 1u)) == 0u)
             vol_bytes = (uint64_t)bsz * tot;
     }
-    if (vol_bytes < 4096u || vol_bytes / 4096u > 0x00800000u)  /* up to 32 GiB */
+    if (vol_bytes < 4096u || vol_bytes / 4096u > 0x00800000u) { /* up to 32 GiB */
+        linux_map_fail(c, 2u, (uint32_t)(vol_bytes >> 12), ftl_part_base);
         return -2;
+    }
     struct hfs_fext whole = { 0u, (uint32_t)(vol_bytes / 4096u), 0u };
-    if (translate_fexts_append(c, ftl_part_base, 0u, &whole, 1u, exts,
-                               LINUX_MAP_MAX_RUNS, &nexts) != 0 || nexts == 0u)
+    int tr = translate_fexts_append(c, ftl_part_base, 0u, &whole, 1u, exts,
+                                    LINUX_MAP_MAX_RUNS, &nexts);
+    if (tr == -2) {
+        /* more runs than the v1 map holds: the compact v3 map */
+        uint32_t runs = 0u;
+        int r3 = linux_volume_map3(c, ftl_part_base, (uint32_t)(vol_bytes / 4096u), &runs);
+        if (r3 > 0)
+            return r3;
+        linux_map_fail(c, r3 == -2 ? 5u : r3 == -3 ? 4u : 3u, runs, ftl_part_base);
+        return r3 == -2 ? -5 : r3 == -3 ? -4 : -3;
+    }
+    if (tr != 0 || nexts == 0u) {
+        linux_map_fail(c, 3u, nexts, ftl_part_base);
         return -3;
+    }
     uint32_t ti = 0u;
     while (ti < nexts && exts[ti].vpn_start >= c->unmap_lo)
         ti++;
-    if (ti == nexts)
+    if (ti == nexts) {
+        linux_map_fail(c, 4u, nexts, ftl_part_base);
         return -4;
+    }
     uint32_t mc = 0xffffffffu;
     mc = crc32_update(mc, hdr->good_bank_bm, sizeof(hdr->good_bank_bm));
     mc = crc32_update(mc, (const uint8_t *)exts, nexts * sizeof(*exts));
@@ -2765,9 +2896,13 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
                  l2v->num_banks == 4u && l2v->bm_stride == 1u && l2v->sects_per_page == 4u &&
                  l2v->page_bits == 8u && l2v->block_bits == 11u && l2v->row_addr_bytes == 4u &&
                  l2v->full_addr_bytes == 8u && l2v->ce_map[0] == 0u && l2v->ce_map[1] == 1u;
+    int lnx_other = is_linux_name(ta->kern_name) && !lnx_v1;
     uint8_t *bm_dst = lnx_v1
         ? ((struct n31_nand_manifest_hdr *)(uintptr_t)MANIFEST_PHYS)->good_bank_bm
+        : lnx_other ? (uint8_t *)(uintptr_t)(MANIFEST_PHYS + 0x1000u)  /* the N31E record goes first */
         : (uint8_t *)(uintptr_t)MANIFEST_PHYS;
+    if (lnx_other && bm_bytes > MANIFEST_MAX_BYTES - 0x1000u)
+        takeover_fail_diag(0xff6600u, 1u, bm_bytes, 0u, 0u);
     if (lnx_v1) {
         ((struct n31_nand_manifest_hdr *)(uintptr_t)MANIFEST_PHYS)->magic = 0u;
         zero_mem(bm_dst, 1088u);
@@ -2797,6 +2932,11 @@ static void nanort_stage(const struct l2v_ctx *l2v, const struct takeover_args *
 
     /* 2b. Linux: the read-only volume map, while the iPod software's
      * translation tables are still in memory (the bundle may cover them) */
+    if (lnx_other) {
+        linux_map_fail(l2v, 9u, 0u, ftl_part_base);
+        nblog_puts("N5L VOLMAP geometry\n");
+        nblog_commit_dram();
+    }
     if (lnx_v1) {
         int runs = linux_volume_map(l2v, ftl_part_base);
         nblog_puts("N5L VOLMAP ");
