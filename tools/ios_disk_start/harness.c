@@ -31,7 +31,7 @@ int main(int argc, char **argv)
     g_disk_blocks = (uint32_t)(ftello(g_disk) / 4096);
     g_disk0 = strtoul(argv[2], 0, 16);
     g_fw = strcmp(argv[3], "-") ? fopen(argv[3], "rb") : NULL;
-    struct l2v_ctx c;
+    struct l2v_ctx c = {0};   /* the FTL reads are simulated: no field is used */
     find_disk_lba0(&c);
     uint32_t base = 0, nf = 0; uint64_t sz = 0;
     static struct hfs_fext fx[1360];
