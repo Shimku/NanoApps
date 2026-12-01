@@ -107,6 +107,10 @@
 #define NANORT_PATH         "/iOS/nanort.bin"
 #define LINUX_NAME          "linux.bin"      /* Linux bundle (n31/linux in iOSOniPodNano), */
 #define LINUX_PATH          "/iOS/linux.bin" /* started the same way as nanort.bin        */
+#ifndef BOOT_TARGET
+#define BOOT_TARGET         ""               /* "linux" / "android" / "sailfish" for Home tiles */
+#endif
+#define BOOT_ONCE_PATH      "/iOS/.boot-once"
 #define ROCKBOX_NAME        "rockbox.bin"      /* Rockbox on Linux (n31/linux/rockbox),   */
 #define ROCKBOX_PATH        "/iOS/rockbox.bin" /* a Linux bundle, started like linux.bin  */
 #define NANORT_LO_PA        0x08000000u /* nanort bundles may use DRAM up to the */
@@ -3533,6 +3537,22 @@ static void set_autoboot_target(const char *img_filename)
     (void)hb_fs_write(AUTOBOOT_PATH, buf, (uint32_t)k);
 }
 
+/* Home-tile apps write this before starting linux.bin. Linux PID 1 reads it
+ * (android/tile/init) and, for "android" or "sailfish", boots that OS
+ * instead of the Linux home screen. The iOS app does not write it. */
+static void write_boot_once(const char *target)
+{
+    if (!target || !target[0])
+        return;
+    if (!hb_fs_exists(IOS_DIR))
+        (void)hb_fs_mkdir(IOS_DIR);
+    char buf[32];
+    int k = 0;
+    append_str(buf, &k, sizeof(buf), target);
+    append_str(buf, &k, sizeof(buf), "\n");
+    (void)hb_fs_write(BOOT_ONCE_PATH, buf, (uint32_t)k);
+}
+
 static void make_os_label(uint32_t ver, char *out, int cap)
 {
     int k = 0;
@@ -4193,6 +4213,25 @@ HB_APP_ENTRY(payload_entry)
     hb_trace_init();
     load_settings();
     scan_installed_os();
+
+    /* Separate Home tiles (Linux.nanoapp, Android.nanoapp, Sailfish.nanoapp):
+     * built with -DBOOT_TARGET="linux" (or android / sailfish). Write
+     * /iOS/.boot-once and start linux.bin at once; no iOS version menu.
+     * The ordinary iOS app has an empty BOOT_TARGET and is unchanged. */
+    if (BOOT_TARGET[0]) {
+        write_boot_once(BOOT_TARGET);
+        if (s_linux_size >= 0x2000u) {
+            hb_fill_screen(HB_BLACK);
+            if (BOOT_TARGET[0] == 'a')
+                hb_draw_str(56, 200, "Starting Android", 1, HB_WHITE, HB_BLACK);
+            else if (BOOT_TARGET[0] == 's')
+                hb_draw_str(52, 200, "Starting Sailfish", 1, HB_WHITE, HB_BLACK);
+            else
+                hb_draw_str(64, 200, "Starting Linux", 1, HB_WHITE, HB_BLACK);
+            launch_nanort(2);
+        }
+        /* linux.bin missing: fall through so the iOS list can show that. */
+    }
 
     /* 1. Cohesive Pre-Desktop Auto-Boot (triggered by silver_resident BEFORE RetailOS
      *    paints the Home Screen!). Keeps the nano's exact device-color boot background

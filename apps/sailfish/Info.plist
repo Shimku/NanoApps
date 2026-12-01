@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>	<string>org.nanoapps.sailfish</string>
+	<key>CFBundleName</key>		<string>Sailfish</string>
+	<key>CFBundleExecutable</key>	<string>sailfish</string>
+	<key>HBAppKind</key>			<integer>1</integer>
+	<key>HBIconGlyph</key>		<string>fish</string>
+	<key>HBIconColor</key>		<string>#2a6fb8</string>
+</dict>
+</plist>
