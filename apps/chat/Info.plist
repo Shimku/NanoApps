@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>	<string>org.nanoapps.chat</string>
+	<key>CFBundleName</key>		<string>Chat</string>
+	<key>CFBundleExecutable</key>	<string>chat</string>
+	<key>HBAppKind</key>			<integer>1</integer>
+	<key>HBIconGlyph</key>		<string>comment-dots</string>
+	<key>HBIconColor</key>		<string>#8b5cf6</string>
+</dict>
+</plist>

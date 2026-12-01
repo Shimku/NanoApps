@@ -4217,9 +4217,10 @@ static void on_frame(void)
     }
 }
 
-/* ---- Home tiles: Linux, Android and Sailfish (BOOT_TARGET set) ----
+/* ---- Home tiles: Android, Sailfish, Chat and Linux (BOOT_TARGET set) ----
  * Each is its own app on the Home Screen and starts /iOS/linux.bin straight
- * into its OS: no iOS list, no Linux home. Linux and Sailfish start at once.
+ * into its OS: no iOS list, no Linux home. Sailfish, Chat (the chatbot, full
+ * screen) and Linux start at once.
  * Android lists the images in /Android (android-1.6.sqfs, android-2.2.sqfs,
  * ...) and starts the one tapped, or the only one at once. What to start
  * goes to Linux in memory (n7boot.h); nothing is written to the iPod. */
@@ -4344,7 +4345,8 @@ static void tile_main(void)
     lv_obj_set_style_bg_color(scr, lv_color_hex(0x0d1117), 0);
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     s_view_list = make_view_container(scr);
-    make_header(s_view_list, t == 'a' ? "Android" : t == 's' ? "Sailfish" : "Linux", false, NULL, NULL);
+    make_header(s_view_list, t == 'a' ? "Android" : t == 's' ? "Sailfish" : t == 'c' ? "Chat" : "Linux",
+                false, NULL, NULL);
     s_list_scroll = lv_obj_create(s_view_list);
     lv_obj_set_size(s_list_scroll, 240, 432 - 44);
     lv_obj_align(s_list_scroll, LV_ALIGN_BOTTOM_MID, 0, 0);
@@ -4386,6 +4388,8 @@ static void tile_main(void)
             tile_start("sailfish", NULL, "Sailfish");
         else
             tile_message("No Sailfish image.\nCopy sailfish.sqfs into\nthe Sailfish folder on the iPod.");
+    } else if (t == 'c') {
+        tile_start("chat", NULL, "Chat");
     } else {
         tile_start("linux", NULL, "Linux");
     }
@@ -4397,8 +4401,8 @@ HB_APP_ENTRY(payload_entry)
     load_settings();
     scan_installed_os();
 
-    /* Separate Home tiles (Linux.nanoapp, Android.nanoapp, Sailfish.nanoapp):
-     * built with -DBOOT_TARGET="linux" (or android / sailfish). Their own
+    /* Separate Home tiles (Android.nanoapp, Sailfish.nanoapp, Chat.nanoapp,
+     * Linux.nanoapp): built with -DBOOT_TARGET="android" (sailfish, chat, linux). Their own
      * screen, never the iOS list. The iOS app has an empty BOOT_TARGET. */
     if (BOOT_TARGET[0]) {
         tile_main();
